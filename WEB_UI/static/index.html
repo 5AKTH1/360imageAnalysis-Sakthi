@@ -1,0 +1,743 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MUMMAS 360 AI & Traffic Analytics Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Inter:wght@300;400;500;600;700&family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/style.css" />
+</head>
+<body>
+  <div class="app-container">
+    <!-- Top Header -->
+    <header class="app-header">
+      <div class="brand-section">
+        <div class="brand-logo">
+          <div class="logo-orb"></div>
+          <span class="logo-icon">🌐</span>
+        </div>
+        <div class="brand-text">
+          <h1 class="brand-title">MUMMAS 360 AI Studio</h1>
+          <p class="brand-subtitle">Omnidirectional Vision, Video Processing & Intelligent Traffic Analytics</p>
+        </div>
+      </div>
+      <div class="header-status">
+        <div class="status-indicator online">
+          <span class="pulse-dot"></span>
+          <span class="status-text" id="engine-status">Engine Online (Localhost:8000)</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Navigation Tabs -->
+    <nav class="nav-tabs" role="tablist">
+      <button class="nav-tab active" data-tab="tab-traffic" id="tab-btn-traffic">
+        <span class="tab-icon">🚗</span>
+        <span class="tab-label">Traffic Analytics</span>
+        <span class="tab-badge">360° + GPS</span>
+      </button>
+      <button class="nav-tab" data-tab="tab-compress" id="tab-btn-compress">
+        <span class="tab-icon">🗜️</span>
+        <span class="tab-label">Video Compression</span>
+        <span class="tab-badge">4K &rarr; 1080p</span>
+      </button>
+      <button class="nav-tab" data-tab="tab-master" id="tab-btn-master">
+        <span class="tab-icon">🔬</span>
+        <span class="tab-label">Object Detection Master</span>
+        <span class="tab-badge">Stitch & Detect</span>
+      </button>
+      <button class="nav-tab" data-tab="tab-uvh26" id="tab-btn-uvh26">
+        <span class="tab-icon">📊</span>
+        <span class="tab-label">UVH-26 Benchmark</span>
+        <span class="tab-badge">Kinematics</span>
+      </button>
+      <button class="nav-tab" data-tab="tab-results" id="tab-btn-results">
+        <span class="tab-icon">📁</span>
+        <span class="tab-label">Results & Media Viewer</span>
+        <span class="tab-badge" id="results-count-badge">Ready</span>
+      </button>
+    </nav>
+
+    <!-- Main Content Container -->
+    <main class="main-content">
+
+      <!-- =================================================================== -->
+      <!-- TAB 1: TRAFFIC ANALYTICS PIPELINE                                   -->
+      <!-- =================================================================== -->
+      <section class="tab-content active" id="tab-traffic">
+        <div class="pipeline-grid">
+          <!-- Left Column: Setup & Inputs -->
+          <div class="card setup-card">
+            <div class="card-header">
+              <div class="card-title-group">
+                <span class="card-icon">🎯</span>
+                <div>
+                  <h2 class="card-title">360° Traffic Analytics Pipeline</h2>
+                  <p class="card-desc">Equirectangular stitching, YOLOv8 <code>best.pt</code> vehicle detection (8 classes), spatial tracking, speed estimation & congestion monitoring.</p>
+                </div>
+              </div>
+            </div>
+
+            <!-- Path Structure Visual Guide -->
+            <div class="structure-guide">
+              <div class="guide-header">
+                <span class="guide-icon">📂</span>
+                <span class="guide-title">Required Folder / File Structure</span>
+                <span class="guide-pill">Must Match One Below</span>
+              </div>
+              <div class="guide-body">
+                <div class="guide-col">
+                  <div class="guide-badge-mode">Mode A: 360 Multi-Lens Session (Recommended)</div>
+                  <pre class="tree-pre"><code>📁 run_YYYYMMDD_HHMMSS/
+ ├── 📁 LENS1/ ── 📹 video_lens1.mp4
+ ├── 📁 LENS2/ ── 📹 video_lens2.mp4
+ ├── 📁 LENS3/ ── 📹 video_lens3.mp4
+ ├── 📁 LENS4/ ── 📹 video_lens4.mp4
+ ├── 📁 LENS5/ ── 📹 video_lens5.mp4
+ └── 📁 LENS6/ ── 📹 video_lens6.mp4
+📁 IMU GPS/ (Sibling Folder)
+ └── 📊 imu_all_topics_*.csv</code></pre>
+                </div>
+                <div class="guide-col">
+                  <div class="guide-badge-mode">Mode B: Pre-Stitched Panoramic Video</div>
+                  <pre class="tree-pre"><code>📁 Any Directory/
+ └── 📹 panoramic_stitched.mp4
+     (Aspect Ratio ~2:1, e.g., 3840x1920 or 1920x960)</code></pre>
+                </div>
+              </div>
+            </div>
+
+            <!-- Form -->
+            <form id="traffic-form" class="pipeline-form">
+              <!-- Input Path Section -->
+              <div class="form-group">
+                <label for="traffic-input-path" class="form-label">
+                  Input Directory or Video File
+                  <span class="req">*</span>
+                </label>
+                <div class="input-action-row">
+                  <input
+                    type="text"
+                    id="traffic-input-path"
+                    class="form-input path-input"
+                    placeholder="e.g. E:\MUMMAS DATA COLLECTION-1080p\31012026\CAMERA\run_20260131_121529_5450"
+                    data-pipeline="traffic"
+                    required
+                  />
+                  <button type="button" class="btn btn-secondary browse-btn" data-target="traffic-input-path">
+                    <span>🔍 Browse</span>
+                  </button>
+                </div>
+                <!-- Real-time Diagnostic Feedback Box -->
+                <div class="diagnostic-box" id="traffic-diagnostic">
+                  <div class="diag-placeholder">Enter or browse a path above to verify folder structure.</div>
+                </div>
+              </div>
+
+              <!-- Output Path Section -->
+              <div class="form-group">
+                <label for="traffic-output-path" class="form-label">
+                  Output Directory
+                  <span class="label-hint">(Auto-generated if left empty)</span>
+                </label>
+                <div class="input-action-row">
+                  <input
+                    type="text"
+                    id="traffic-output-path"
+                    class="form-input path-input"
+                    placeholder="Auto: D:\MUMMAS\360ImageAnalysis_Vishwak\TRAFFIC_ANALYTICS\output\run_..."
+                  />
+                  <button type="button" class="btn btn-secondary browse-btn" data-target="traffic-output-path">
+                    <span>🔍 Browse</span>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Parameters Grid -->
+              <div class="form-row params-grid">
+                <div class="form-group">
+                  <label class="form-label">Processing Duration</label>
+                  <div class="preset-chips duration-chips" data-target="traffic-duration">
+                    <button type="button" class="chip" data-val="10">10s Quick Test</button>
+                    <button type="button" class="chip" data-val="60">1 Min</button>
+                    <button type="button" class="chip" data-val="300">5 Min</button>
+                    <button type="button" class="chip" data-val="600">10 Min</button>
+                    <button type="button" class="chip active" data-val="all">All</button>
+                  </div>
+                  <input type="text" id="traffic-duration" class="form-input small" value="all" placeholder="seconds or 'all'" />
+                </div>
+
+                <div class="form-group">
+                  <label class="form-label">Processing FPS</label>
+                  <div class="preset-chips fps-chips" data-target="traffic-fps">
+                    <button type="button" class="chip active" data-val="10">10 FPS (Optimal)</button>
+                    <button type="button" class="chip" data-val="5">5 FPS (Fast)</button>
+                    <button type="button" class="chip" data-val="30">30 FPS (Native)</button>
+                  </div>
+                  <input type="number" id="traffic-fps" class="form-input small" value="10" min="1" max="60" />
+                </div>
+              </div>
+
+              <div class="form-row checkboxes-row">
+                <label class="custom-checkbox">
+                  <input type="checkbox" id="traffic-save-video" checked />
+                  <span class="checkmark"></span>
+                  <span class="cb-label">Generate Annotated 360° MP4 Video Output</span>
+                </label>
+              </div>
+
+              <!-- Action Buttons -->
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary launch-btn" id="btn-run-traffic">
+                  <span class="btn-icon">🚀</span>
+                  <span class="btn-text">Execute 360 Traffic Pipeline</span>
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Right Column: Info & Feature Highlights -->
+          <div class="card info-card">
+            <h3 class="info-title">Pipeline Capabilities</h3>
+            <ul class="feature-list">
+              <li>
+                <span class="feature-icon">⚡</span>
+                <div>
+                  <strong>Fast Omnidirectional Stitching:</strong> Multi-threaded fisheye undistortion using precomputed coordinate maps (700+ FPS).
+                </div>
+              </li>
+              <li>
+                <span class="feature-icon">🎯</span>
+                <div>
+                  <strong>8 Canonical Vehicle Classes:</strong> Car, Motorcycle, Auto-rickshaw, Bus, Truck, Tempo, Bicycle, Tractor.
+                </div>
+              </li>
+              <li>
+                <span class="feature-icon">📍</span>
+                <div>
+                  <strong>GPS / IMU Telemetry Fusion:</strong> Synchronizes vehicle detections with GPS position, vehicle speed, and acceleration.
+                </div>
+              </li>
+              <li>
+                <span class="feature-icon">🚦</span>
+                <div>
+                  <strong>Congestion & Kinematics:</strong> Windowed congestion scoring, speed distribution, density per second.
+                </div>
+              </li>
+              <li>
+                <span class="feature-icon">🛡️</span>
+                <div>
+                  <strong>Strict Read-Only Protection:</strong> Never modifies or writes any files on external drive (e.g. <code>E:\</code>).
+                </div>
+              </li>
+            </ul>
+
+            <div class="output-preview-box">
+              <span class="preview-title">Deliverables Produced:</span>
+              <div class="badge-tag-cloud">
+                <span class="tag">traffic_summary.json</span>
+                <span class="tag">traffic_metrics_per_second.csv</span>
+                <span class="tag">annotated_video.mp4</span>
+                <span class="tag">congestion_timeline.csv</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- TAB 2: VIDEO COMPRESSION PIPELINE                                   -->
+      <!-- =================================================================== -->
+      <section class="tab-content" id="tab-compress">
+        <div class="pipeline-grid">
+          <div class="card setup-card">
+            <div class="card-header">
+              <div class="card-title-group">
+                <span class="card-icon">🗜️</span>
+                <div>
+                  <h2 class="card-title">4K Video Compression & Downscaling Hub</h2>
+                  <p class="card-desc">Batch downscales 4K raw fisheye videos to 1080p, 720p, or 480p while preserving folder hierarchies, metadata, and timestamps.</p>
+                </div>
+              </div>
+            </div>
+
+            <!-- Structure Guide -->
+            <div class="structure-guide">
+              <div class="guide-header">
+                <span class="guide-icon">📂</span>
+                <span class="guide-title">Expected Folder Structure</span>
+                <span class="guide-pill">Directory with Camera Sessions</span>
+              </div>
+              <div class="guide-body">
+                <div class="guide-col full-width">
+                  <pre class="tree-pre"><code>📁 MUMMAS DATA COLLECTION/ (Source Root)
+ └── 📁 31012026/
+      ├── 📁 CAMERA/
+      │    └── 📁 run_20260131_121529_5450/
+      │         ├── 📁 LENS1/ ... LENS6/ (*.mp4)
+      └── 📁 IMU GPS/ (imu_all_topics_*.csv)</code></pre>
+                </div>
+              </div>
+            </div>
+
+            <!-- Form -->
+            <form id="compress-form" class="pipeline-form">
+              <div class="form-group">
+                <label for="compress-input-path" class="form-label">
+                  Source Folder (Containing 4K Videos or Runs)
+                  <span class="req">*</span>
+                </label>
+                <div class="input-action-row">
+                  <input
+                    type="text"
+                    id="compress-input-path"
+                    class="form-input path-input"
+                    placeholder="e.g. D:\MUMMAS\MUMMAS DATA COLLECTION or E:\MUMMAS DATA COLLECTION"
+                    data-pipeline="compress"
+                    required
+                  />
+                  <button type="button" class="btn btn-secondary browse-btn" data-target="compress-input-path">
+                    <span>🔍 Browse</span>
+                  </button>
+                </div>
+                <div class="diagnostic-box" id="compress-diagnostic">
+                  <div class="diag-placeholder">Select source folder to verify video contents.</div>
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label for="compress-output-path" class="form-label">
+                  Destination Output Folder
+                  <span class="label-hint">(Target directory for compressed videos)</span>
+                </label>
+                <div class="input-action-row">
+                  <input
+                    type="text"
+                    id="compress-output-path"
+                    class="form-input path-input"
+                    placeholder="e.g. D:\MUMMAS\MUMMAS DATA COLLECTION-1080p"
+                  />
+                  <button type="button" class="btn btn-secondary browse-btn" data-target="compress-output-path">
+                    <span>🔍 Browse</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label class="form-label">Target Resolution</label>
+                <div class="resolution-selector">
+                  <label class="res-card active">
+                    <input type="radio" name="res-choice" value="1080p" checked />
+                    <span class="res-name">1080p (Full HD)</span>
+                    <span class="res-dim">1920 &times; 1080</span>
+                    <span class="res-desc">Recommended balance of high visual clarity and fast processing.</span>
+                  </label>
+                  <label class="res-card">
+                    <input type="radio" name="res-choice" value="720p" />
+                    <span class="res-name">720p (HD)</span>
+                    <span class="res-dim">1280 &times; 720</span>
+                    <span class="res-desc">Fast compression, reduced storage footprint.</span>
+                  </label>
+                  <label class="res-card">
+                    <input type="radio" name="res-choice" value="480p" />
+                    <span class="res-name">480p (SD)</span>
+                    <span class="res-dim">854 &times; 480</span>
+                    <span class="res-desc">Ultra-compact storage for mobile/edge preview.</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary launch-btn" id="btn-run-compress">
+                  <span class="btn-icon">🗜️</span>
+                  <span class="btn-text">Start Video Compression</span>
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card info-card">
+            <h3 class="info-title">Compression Benefits</h3>
+            <ul class="feature-list">
+              <li>
+                <span class="feature-icon">🚀</span>
+                <div>
+                  <strong>Hardware Acceleration:</strong> Uses NVIDIA NVENC / CUDA when available, with automatic CPU fallbacks.
+                </div>
+              </li>
+              <li>
+                <span class="feature-icon">📑</span>
+                <div>
+                  <strong>Master Mapping Generation:</strong> Builds <code>Master_Mapping.csv</code> recording frame numbers, UTC/IST timestamps, and file locations.
+                </div>
+              </li>
+              <li>
+                <span class="feature-icon">💾</span>
+                <div>
+                  <strong>70-80% Storage Savings:</strong> Dramatically speeds up downstream AI inference and network transfers.
+                </div>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- TAB 3: OBJECT DETECTION MASTER HUB                                  -->
+      <!-- =================================================================== -->
+      <section class="tab-content" id="tab-master">
+        <div class="pipeline-grid">
+          <div class="card setup-card">
+            <div class="card-header">
+              <div class="card-title-group">
+                <span class="card-icon">🔬</span>
+                <div>
+                  <h2 class="card-title">PIPELINE Master Object Detection & Stitching</h2>
+                  <p class="card-desc">Execute multi-camera panoramic stitching coupled with multi-class object detection and tracking.</p>
+                </div>
+              </div>
+            </div>
+
+            <!-- Form -->
+            <form id="master-form" class="pipeline-form">
+              <div class="form-group">
+                <label for="master-input-path" class="form-label">
+                  Input 360 Session Folder or Stitched Video
+                  <span class="req">*</span>
+                </label>
+                <div class="input-action-row">
+                  <input
+                    type="text"
+                    id="master-input-path"
+                    class="form-input path-input"
+                    placeholder="Path to run_YYYYMMDD_HHMMSS or stitched .mp4 video"
+                    data-pipeline="pipeline_master"
+                    required
+                  />
+                  <button type="button" class="btn btn-secondary browse-btn" data-target="master-input-path">
+                    <span>🔍 Browse</span>
+                  </button>
+                </div>
+                <div class="diagnostic-box" id="master-diagnostic">
+                  <div class="diag-placeholder">Select multi-lens run or video to inspect.</div>
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label for="master-output-path" class="form-label">
+                  Output Directory
+                </label>
+                <div class="input-action-row">
+                  <input
+                    type="text"
+                    id="master-output-path"
+                    class="form-input path-input"
+                    placeholder="Auto: D:\MUMMAS\360ImageAnalysis_Vishwak\Results\master_..."
+                  />
+                  <button type="button" class="btn btn-secondary browse-btn" data-target="master-output-path">
+                    <span>🔍 Browse</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="form-row params-grid">
+                <div class="form-group">
+                  <label for="master-model-path" class="form-label">YOLO Model Weights (.pt)</label>
+                  <input
+                    type="text"
+                    id="master-model-path"
+                    class="form-input"
+                    placeholder="Default: Vehicle_detection_360\best.pt"
+                  />
+                </div>
+
+                <div class="form-group">
+                  <label for="master-conf" class="form-label">Confidence Threshold</label>
+                  <input
+                    type="number"
+                    id="master-conf"
+                    class="form-input"
+                    value="0.25"
+                    step="0.05"
+                    min="0.05"
+                    max="0.95"
+                  />
+                </div>
+              </div>
+
+              <div class="form-row params-grid">
+                <div class="form-group">
+                  <label class="form-label">Duration</label>
+                  <input type="text" id="master-duration" class="form-input" value="all" placeholder="'all' or seconds (e.g. 60)" />
+                </div>
+                <div class="form-group">
+                  <label class="form-label">Target FPS</label>
+                  <input type="number" id="master-fps" class="form-input" value="10" min="1" max="60" />
+                </div>
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary launch-btn" id="btn-run-master">
+                  <span class="btn-icon">🔬</span>
+                  <span class="btn-text">Execute Master Detection</span>
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card info-card">
+            <h3 class="info-title">Master Processing Pipeline</h3>
+            <p class="info-text">Seamlessly unites omnidirectional camera geometry with Deep Neural Network detectors. Applies spherical coordinate projection to remove distortions and produce normalized equirectangular frames suitable for tracking.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- TAB 4: UVH-26 MIXED TRAFFIC BENCHMARK                               -->
+      <!-- =================================================================== -->
+      <section class="tab-content" id="tab-uvh26">
+        <div class="pipeline-grid">
+          <div class="card setup-card">
+            <div class="card-header">
+              <div class="card-title-group">
+                <span class="card-icon">📊</span>
+                <div>
+                  <h2 class="card-title">UVH-26 Mixed Traffic Benchmark Module</h2>
+                  <p class="card-desc">Evaluates heterogeneous Indian traffic conditions across 8 canonical vehicle categories with speed variation and spatio-temporal density metrics.</p>
+                </div>
+              </div>
+            </div>
+
+            <!-- Form -->
+            <form id="uvh26-form" class="pipeline-form">
+              <div class="form-group">
+                <label for="uvh26-input-path" class="form-label">
+                  Input Video or Multi-Lens Run
+                  <span class="req">*</span>
+                </label>
+                <div class="input-action-row">
+                  <input
+                    type="text"
+                    id="uvh26-input-path"
+                    class="form-input path-input"
+                    placeholder="Path to video or 360 multi-lens run"
+                    data-pipeline="uvh26"
+                    required
+                  />
+                  <button type="button" class="btn btn-secondary browse-btn" data-target="uvh26-input-path">
+                    <span>🔍 Browse</span>
+                  </button>
+                </div>
+                <div class="diagnostic-box" id="uvh26-diagnostic">
+                  <div class="diag-placeholder">Select input to verify for benchmark evaluation.</div>
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label for="uvh26-output-path" class="form-label">Output Directory</label>
+                <div class="input-action-row">
+                  <input
+                    type="text"
+                    id="uvh26-output-path"
+                    class="form-input path-input"
+                    placeholder="Auto: D:\MUMMAS\360ImageAnalysis_Vishwak\TRAFFIC_ANALYTICS\output\uvh26_..."
+                  />
+                  <button type="button" class="btn btn-secondary browse-btn" data-target="uvh26-output-path">
+                    <span>🔍 Browse</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="form-row params-grid">
+                <div class="form-group">
+                  <label class="form-label">Duration</label>
+                  <input type="text" id="uvh26-duration" class="form-input" value="all" placeholder="'all' or seconds" />
+                </div>
+                <div class="form-group">
+                  <label class="form-label">Confidence</label>
+                  <input type="number" id="uvh26-conf" class="form-input" value="0.25" step="0.05" min="0.05" max="0.95" />
+                </div>
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary launch-btn" id="btn-run-uvh26">
+                  <span class="btn-icon">📊</span>
+                  <span class="btn-text">Run UVH-26 Benchmark</span>
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card info-card">
+            <h3 class="info-title">Benchmark Parameters</h3>
+            <ul class="feature-list">
+              <li><strong>Kinematic Speed Distribution:</strong> Mean speed, variance, and speed coefficient of variation (CV_v).</li>
+              <li><strong>Spatial Vehicle Density:</strong> Longitudinal & lateral occupancy in vehicles/km.</li>
+              <li><strong>Heterogeneity Index:</strong> Vehicle category entropy for mixed traffic flows.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- TAB 5: RESULTS & MEDIA VIEWER                                       -->
+      <!-- =================================================================== -->
+      <section class="tab-content" id="tab-results">
+        <div class="results-layout">
+          <!-- Sidebar: Runs List -->
+          <div class="card runs-sidebar">
+            <div class="sidebar-header">
+              <h3 class="sidebar-title">Processed Runs</h3>
+              <button type="button" class="btn-icon-only" id="btn-refresh-runs" title="Refresh List">🔄</button>
+            </div>
+            <div class="runs-filter">
+              <input type="text" id="runs-search" class="form-input small" placeholder="Search runs..." />
+            </div>
+            <div class="runs-list" id="runs-list-container">
+              <div class="loading-state">Loading runs...</div>
+            </div>
+          </div>
+
+          <!-- Main Results Display Area -->
+          <div class="card run-details-card">
+            <div id="no-run-selected" class="empty-state">
+              <div class="empty-icon">📊</div>
+              <h3>Select a Run to Inspect</h3>
+              <p>Choose any completed pipeline run from the list on the left to view metrics, play output videos, and browse CSV tables.</p>
+            </div>
+
+            <div id="run-active-view" class="run-active-view hidden">
+              <!-- Run Header -->
+              <div class="active-run-header">
+                <div>
+                  <h2 class="active-run-title" id="active-run-title">run_xyz</h2>
+                  <p class="active-run-path" id="active-run-path">Path</p>
+                </div>
+                <div class="run-files-badges" id="active-run-badges"></div>
+              </div>
+
+              <!-- Summary Metrics Cards -->
+              <div class="metrics-grid" id="run-metrics-grid"></div>
+
+              <!-- Sub-tabs in Results: Video, CSV Data, Raw JSON -->
+              <div class="results-subtabs">
+                <button class="subtab-btn active" data-subtab="subtab-video">🎬 Video Player</button>
+                <button class="subtab-btn" data-subtab="subtab-data">📋 CSV Data Table</button>
+                <button class="subtab-btn" data-subtab="subtab-json">📄 Raw Summary JSON</button>
+              </div>
+
+              <!-- Subtab 1: Video Player -->
+              <div class="subtab-content active" id="subtab-video">
+                <div class="video-container" id="video-wrapper">
+                  <video id="results-video-player" controls preload="metadata" class="media-video">
+                    Your browser does not support HTML5 video playback.
+                  </video>
+                  <div class="video-empty-state hidden" id="video-empty">
+                    <p>No video file (.mp4) generated for this run.</p>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Subtab 2: CSV Data Viewer -->
+              <div class="subtab-content" id="subtab-data">
+                <div class="csv-viewer-controls">
+                  <select id="csv-file-selector" class="form-select small"></select>
+                  <span class="csv-row-count" id="csv-row-count"></span>
+                </div>
+                <div class="table-responsive" id="csv-table-wrapper">
+                  <table class="data-table" id="csv-table">
+                    <thead id="csv-thead"></thead>
+                    <tbody id="csv-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+
+              <!-- Subtab 3: Raw JSON -->
+              <div class="subtab-content" id="subtab-json">
+                <pre class="json-code-view"><code id="json-raw-content"></code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+    </main>
+
+    <!-- =================================================================== -->
+    <!-- LIVE EXECUTION DRAWER / CONSOLE                                     -->
+    <!-- =================================================================== -->
+    <div class="execution-drawer" id="execution-drawer">
+      <div class="drawer-header">
+        <div class="drawer-status-group">
+          <span class="status-badge status-idle" id="job-status-badge">Idle</span>
+          <span class="drawer-job-title" id="job-title-display">No active task running</span>
+        </div>
+        <div class="drawer-actions">
+          <button type="button" class="btn btn-sm btn-danger hidden" id="btn-cancel-job">⏹ Stop Job</button>
+          <button type="button" class="btn btn-sm btn-secondary" id="btn-toggle-terminal">_ Terminal</button>
+          <button type="button" class="btn btn-sm btn-success hidden" id="btn-view-results-shortcut">View Results &rarr;</button>
+        </div>
+      </div>
+
+      <div class="drawer-progress-container">
+        <div class="progress-bar-bg">
+          <div class="progress-bar-fill" id="job-progress-fill" style="width: 0%;"></div>
+        </div>
+        <div class="progress-meta">
+          <span id="job-progress-text">0%</span>
+          <span id="job-elapsed-text">0.0s elapsed</span>
+        </div>
+      </div>
+
+      <div class="terminal-container" id="terminal-wrapper">
+        <div class="terminal-bar">
+          <span class="term-dots"><span class="dot red"></span><span class="dot yellow"></span><span class="dot green"></span></span>
+          <span class="term-title">Console Output Stream</span>
+          <button type="button" class="btn-term-clear" id="btn-clear-term" title="Clear console">Clear</button>
+        </div>
+        <div class="terminal-output" id="terminal-output">
+          <div class="term-line info">[SYSTEM] Console initialized. Ready to execute pipeline.</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- =================================================================== -->
+    <!-- FILE / FOLDER BROWSER MODAL                                         -->
+    <!-- =================================================================== -->
+    <div class="modal-overlay hidden" id="browser-modal">
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <div class="modal-title-group">
+            <span class="modal-icon">📁</span>
+            <h3 class="modal-title">System File & Folder Explorer</h3>
+          </div>
+          <button type="button" class="modal-close" id="btn-close-modal">&times;</button>
+        </div>
+        <div class="modal-body">
+          <div class="browser-breadcrumbs" id="browser-breadcrumbs">
+            <button class="crumb-btn" data-path="drives">Computer</button>
+          </div>
+          <div class="browser-tree-view" id="browser-tree">
+            <div class="loading-state">Loading directories...</div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <div class="browser-selected-preview">
+            <span class="sel-label">Selected:</span>
+            <span class="sel-path" id="modal-selected-path">None</span>
+          </div>
+          <div class="modal-btn-group">
+            <button type="button" class="btn btn-secondary" id="btn-modal-cancel">Cancel</button>
+            <button type="button" class="btn btn-primary" id="btn-modal-select">Select This Path</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+  </div>
+
+  <script src="/static/js/app.js"></script>
+</body>
+</html>

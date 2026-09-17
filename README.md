@@ -570,8 +570,13 @@ python Vehicle_detection_360/FINAL_panoramic_detection.py
 
 # 6. Detect pedestrians on panorama
 python Human_detection_360/FINAL_panoramic_detection.py
+
+# 7. Run standalone 360 Traffic Analytics (8 Canonical Classes, Heavy Vehicle %, Congestion & GPS)
+python TRAFFIC_ANALYTICS/traffic_pipeline.py --video "E:\MUMMAS DATA COLLECTION-1080p\..." --duration 10m --save-video
 \\\
+
+For complete mathematical formulations, kinematics formulas, congestion thresholds, and parameter calculations, see [TRAFFIC_ANALYTICS/README.md](TRAFFIC_ANALYTICS/README.md).
 
 ---
 
-*Last updated: July 2026*
+*Last updated: September 2026*

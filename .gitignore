@@ -30,7 +30,9 @@ env/
 # =========================
 OUTPUT/
 TEST_OUTPUT/
+Results/
 runs/
+pipeline_stitch_cache/
 
 # =========================
 # Logs
