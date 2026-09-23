@@ -1,0 +1,12 @@
+[
+  {"track_id": 101, "class_name": "car", "timestamp": 0.0, "bbox": [100, 100, 200, 200], "confidence": 0.95},
+  {"track_id": 102, "class_name": "diesel_truck", "timestamp": 0.0, "bbox": [300, 200, 400, 300], "confidence": 0.91},
+  {"track_id": 101, "class_name": "car", "timestamp": 0.5, "bbox": [102, 100, 202, 200], "confidence": 0.94},
+  {"track_id": 102, "class_name": "diesel_truck", "timestamp": 0.5, "bbox": [305, 200, 405, 300], "confidence": 0.92},
+  {"track_id": 101, "class_name": "car", "timestamp": 1.0, "bbox": [105, 100, 205, 200], "confidence": 0.96},
+  {"track_id": 102, "class_name": "diesel_truck", "timestamp": 1.0, "bbox": [310, 200, 410, 300], "confidence": 0.90},
+  {"track_id": 101, "class_name": "car", "timestamp": 1.5, "bbox": [108, 100, 208, 200], "confidence": 0.95},
+  {"track_id": 102, "class_name": "diesel_truck", "timestamp": 1.5, "bbox": [315, 200, 415, 300], "confidence": 0.93},
+  {"track_id": 101, "class_name": "car", "timestamp": 2.0, "bbox": [112, 100, 212, 200], "confidence": 0.97},
+  {"track_id": 102, "class_name": "diesel_truck", "timestamp": 2.0, "bbox": [320, 200, 420, 300], "confidence": 0.92}
+]

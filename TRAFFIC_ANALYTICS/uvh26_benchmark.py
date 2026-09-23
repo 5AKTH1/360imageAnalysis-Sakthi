@@ -203,6 +203,47 @@ def format_seconds_to_timestamp(seconds: float) -> str:
     return f"{hrs:02d}:{mins:02d}:{secs:02d}.{millis:03d}"
 
 
+def parse_selection_indices(selection_str: str, items: List[str]) -> List[str]:
+    """
+    Parse a user selection string into a list of selected items.
+    Supports:
+      - '' -> [items[0]] (default first item)
+      - 'all', 'a', '*' -> items (all items)
+      - '1', '2' -> [items[0]], [items[1]]
+      - '1, 3, 5' -> comma-separated indices
+      - '1-3' -> ranges (inclusive)
+      - '1-3, 5' -> combination of ranges and individual numbers
+    """
+    cleaned = selection_str.strip().lower()
+    if not cleaned:
+        return [items[0]] if items else []
+    if cleaned in ("all", "a", "*"):
+        return list(items)
+
+    selected_indices = set()
+    tokens = [t.strip() for t in cleaned.replace(",", " ").split() if t.strip()]
+
+    for token in tokens:
+        if "-" in token:
+            parts = token.split("-")
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                start = int(parts[0]) - 1
+                end = int(parts[1]) - 1
+                for idx in range(min(start, end), max(start, end) + 1):
+                    if 0 <= idx < len(items):
+                        selected_indices.add(idx)
+        elif token.isdigit():
+            idx = int(token) - 1
+            if 0 <= idx < len(items):
+                selected_indices.add(idx)
+
+    if not selected_indices:
+        return [items[0]] if items else []
+
+    sorted_indices = sorted(list(selected_indices))
+    return [items[i] for i in sorted_indices]
+
+
 # ============================================================================
 # UVH-26 Benchmark & Testing Engine
 # ============================================================================
@@ -535,31 +576,29 @@ def run_interactive_menu():
 
         break
 
-    selected_video = None
+    targets_to_run: List[str] = []
     if len(videos) == 1:
-        selected_video = videos[0]
-        ConsoleUI.success(f"Discovered Video: {selected_video}")
+        targets_to_run = [videos[0]]
+        ConsoleUI.success(f"Discovered Video: {os.path.basename(videos[0])}")
     else:
-        ConsoleUI.info(f"Discovered {len(videos)} video file(s):")
-        for idx, v in enumerate(videos[:15], 1):
-            print(f"  {idx}) {v}")
-        if len(videos) > 15:
-            print(f"  ... and {len(videos) - 15} more.")
+        ConsoleUI.info(f"Detected {len(videos)} video file(s).")
+        print("\nExecution Options:")
+        print(f"  [1] Run ALL detected videos ({len(videos)} total) [DEFAULT]")
+        print("  [2] Select specific video(s) to run")
 
-        while True:
-            choice = ConsoleUI.prompt(f"Select video to test (1-{min(len(videos), 15)}) [default: 1]: ")
-            if not choice:
-                selected_video = videos[0]
-                break
-            try:
-                c_idx = int(choice) - 1
-                if 0 <= c_idx < len(videos):
-                    selected_video = videos[c_idx]
-                    break
-                else:
-                    ConsoleUI.error("Invalid choice index.")
-            except ValueError:
-                ConsoleUI.error("Please enter a valid number.")
+        exec_choice = ConsoleUI.prompt("Choose an option [1 or 2, default: 1]: ").strip().lower()
+        if exec_choice in ("", "1", "all", "a"):
+            targets_to_run = videos
+            ConsoleUI.success(f"Selected: Running ALL {len(videos)} detected videos.")
+        else:
+            print("\nDetected Videos:")
+            for idx, v in enumerate(videos, 1):
+                name = os.path.basename(os.path.normpath(v))
+                print(f"  {idx}) {name}")
+            sel_prompt = f"Enter video number(s) to test (e.g. '1', '1,3', '1-3', or 'all') [default: 1]: "
+            selection = ConsoleUI.prompt(sel_prompt).strip()
+            targets_to_run = parse_selection_indices(selection, videos)
+            ConsoleUI.success(f"Selected {len(targets_to_run)} video(s) to test.")
 
     # 2. Prompt for Output Location
     default_out = os.path.normpath(DEFAULT_OUTPUT_DIR)
@@ -583,12 +622,27 @@ def run_interactive_menu():
 
     # Run Benchmark
     runner = UVH26BenchmarkRunner()
-    runner.run_benchmark(
-        video_path=selected_video,
-        output_dir=output_dir,
-        duration_seconds=duration_sec,
-        save_annotated_video=save_video,
-    )
+    if len(targets_to_run) == 1:
+        runner.run_benchmark(
+            video_path=targets_to_run[0],
+            output_dir=output_dir,
+            duration_seconds=duration_sec,
+            save_annotated_video=save_video,
+        )
+    else:
+        for idx, v in enumerate(targets_to_run, 1):
+            v_name = os.path.splitext(os.path.basename(v))[0]
+            v_out = os.path.join(output_dir, v_name)
+            os.makedirs(v_out, exist_ok=True)
+            print(f"\n{'=' * 70}")
+            print(f"[{idx}/{len(targets_to_run)}] BENCHMARKING: {v_name}")
+            print(f"{'=' * 70}")
+            runner.run_benchmark(
+                video_path=v,
+                output_dir=v_out,
+                duration_seconds=duration_sec,
+                save_annotated_video=save_video,
+            )
 
 
 def main():
@@ -639,6 +693,16 @@ def main():
         dest="save_video",
         help="Disable saving annotated video.",
     )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Run all discovered video files in batch mode.",
+    )
+    parser.add_argument(
+        "--select",
+        default=None,
+        help="Selection string for discovered videos (e.g. '1-3', '1,4', 'all').",
+    )
 
     args = parser.parse_args()
 
@@ -656,7 +720,13 @@ def main():
             ConsoleUI.error(f"No video files found at: {args.video}")
             sys.exit(1)
 
-        selected_video = videos[0]
+        if args.select:
+            targets_to_run = parse_selection_indices(args.select, videos)
+        elif args.all:
+            targets_to_run = videos
+        else:
+            targets_to_run = [videos[0]]
+
         duration_sec = parse_duration_string(args.duration)
 
         runner = UVH26BenchmarkRunner(
@@ -664,12 +734,28 @@ def main():
             conf_threshold=args.conf,
             iou_threshold=args.iou,
         )
-        runner.run_benchmark(
-            video_path=selected_video,
-            output_dir=args.output_dir,
-            duration_seconds=duration_sec,
-            save_annotated_video=args.save_video,
-        )
+
+        if len(targets_to_run) == 1:
+            runner.run_benchmark(
+                video_path=targets_to_run[0],
+                output_dir=args.output_dir,
+                duration_seconds=duration_sec,
+                save_annotated_video=args.save_video,
+            )
+        else:
+            for idx, v in enumerate(targets_to_run, 1):
+                v_name = os.path.splitext(os.path.basename(v))[0]
+                v_out = os.path.join(args.output_dir, v_name)
+                os.makedirs(v_out, exist_ok=True)
+                print(f"\n{'=' * 70}")
+                print(f"[{idx}/{len(targets_to_run)}] BENCHMARKING: {v_name}")
+                print(f"{'=' * 70}")
+                runner.run_benchmark(
+                    video_path=v,
+                    output_dir=v_out,
+                    duration_seconds=duration_sec,
+                    save_annotated_video=args.save_video,
+                )
 
 
 if __name__ == "__main__":

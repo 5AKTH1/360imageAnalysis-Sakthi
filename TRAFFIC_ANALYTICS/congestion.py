@@ -1,36 +1,28 @@
 """
-Core Traffic Congestion Analyzer Module.
+Core Traffic Congestion Analyzer Module with Physical Kinematics & Parked Vehicle Isolation.
 
-==============================================================================
-IMPORTANT NOTICE: PROTOTYPE / IMAGE-SPACE MOVEMENT ONLY
-==============================================================================
-This module computes traffic states based on RELATIVE IMAGE-SPACE MOVEMENT
-(pixels per second). It does NOT calculate physical world speed (km/h or m/s).
-Because the 360-degree camera is mounted on a moving vehicle (ego-vehicle):
-  1. Image-space vehicle motion is an apparent displacement relative to the
-     camera coordinate frame.
-  2. Ego-vehicle forward movement, braking, turns, or vibrations cause apparent
-     optical shift of surrounding objects.
-  3. No physical ground speed calibration or optical flow ego-cancellation is
-     performed in this initial standalone prototype.
-==============================================================================
+Evaluates traffic flow states:
+- FREE_FLOW: Smooth, continuous vehicular movement (>30 km/h or high moving ratio).
+- STOP_AND_GO: Churning traffic with repeated stopping and accelerating cycles.
+- IDLING: Stalled or heavily congested queuing traffic (<5 km/h or high stationary ratio).
+
+Separates curbside PARKED vehicles from active roadway traffic so stationary parked cars
+do not falsely trigger idling alarms in free-flowing traffic.
 """
 
 import math
 from collections import defaultdict, deque
 from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
+
 from .traffic_config import CongestionConfig, CongestionState, VehicleMotionState
+from .traffic_geometry import calculate_physical_speed_kmh, classify_track_kinematics, euclidean_distance
 
 
 # ============================================================================
 # Pure, Unit-Testable Mathematical & Trajectory Helpers
 # ============================================================================
-
-def euclidean_distance(p1: Tuple[float, float], p2: Tuple[float, float]) -> float:
-    """Calculate 2D Euclidean distance between two image-space coordinate points."""
-    return math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-
 
 def calculate_segment_speeds(
     points: List[Tuple[float, float]],
@@ -38,7 +30,6 @@ def calculate_segment_speeds(
 ) -> List[Tuple[float, float, float]]:
     """
     Calculate instantaneous displacement, dt, and apparent speed for consecutive points.
-
     Returns:
         List of tuples: (displacement_px, dt_seconds, speed_px_per_sec)
     """
@@ -63,54 +54,70 @@ def classify_track_motion(
 ) -> VehicleMotionState:
     """
     Classify the motion state of an individual vehicle over its recorded history.
+    Uses physical ground positions and ego-speed if available; falls back to
+    apparent image-space displacement if only pixel centroids are provided.
 
     Args:
         history: List of observation dicts for a single track, sorted chronologically.
-                 Each item: {"timestamp": float, "center": [x, y], ...}
         config: CongestionConfig instance containing thresholds.
 
     Returns:
-        VehicleMotionState enum: STATIONARY, MOVING, STOP_AND_GO, or INSUFFICIENT_DATA.
+        VehicleMotionState enum: STATIONARY, MOVING, STOP_AND_GO, PARKED, QUEUED, or INSUFFICIENT_DATA.
     """
     if len(history) < config.min_observations_per_track:
         return VehicleMotionState.INSUFFICIENT_DATA
 
-    timestamps = [obs["timestamp"] for obs in history]
+    timestamps = [float(obs["timestamp"]) for obs in history]
     duration = timestamps[-1] - timestamps[0]
 
     if duration < config.min_track_duration_seconds:
         return VehicleMotionState.INSUFFICIENT_DATA
 
+    # 1. Check if pre-classified or physical kinematics data is provided
+    pre_state = history[-1].get("motion_state")
+    if pre_state and isinstance(pre_state, VehicleMotionState):
+        return pre_state
+    if pre_state and str(pre_state) in VehicleMotionState.__members__:
+        return VehicleMotionState(str(pre_state))
+
+    # 2. Check if physical ground positions (X_rel, Y_rel) and ego speeds are provided
+    if all(obs.get("x_rel") is not None and obs.get("y_rel") is not None for obs in history):
+        positions_xy = [(float(obs["x_rel"]), float(obs["y_rel"])) for obs in history]
+        ego_speeds = [float(obs.get("ego_speed_mps", 0.0)) for obs in history]
+        state, _, _ = classify_track_kinematics(
+            positions_xy=positions_xy,
+            timestamps=timestamps,
+            ego_speeds_mps=ego_speeds,
+            parked_max_travel_m=config.parked_max_travel_meters,
+            moving_min_travel_m=config.moving_min_travel_meters,
+            min_observations=config.min_observations_per_track,
+        )
+        return state
+
+    # 3. Fallback: Image-space pixel displacement
     points = [(float(obs["center"][0]), float(obs["center"][1])) for obs in history]
     segments = calculate_segment_speeds(points, timestamps)
 
     if not segments:
         return VehicleMotionState.INSUFFICIENT_DATA
 
-    # Compute total path displacement and weighted average speed
     total_dist = sum(seg[0] for seg in segments)
     total_time = sum(seg[1] for seg in segments)
     avg_speed = total_dist / total_time if total_time > 0 else 0.0
 
-    # Analyze segment-level motion states to identify stop-and-go alternations
     stationary_thresh = config.stationary_speed_threshold_px_per_sec
-    segment_states: List[bool] = [seg[2] < stationary_thresh for seg in segments]  # True = stationary
+    segment_states: List[bool] = [seg[2] < stationary_thresh for seg in segments]
 
-    # Count transitions between stationary and moving states
     transitions = sum(
         1 for i in range(1, len(segment_states))
         if segment_states[i] != segment_states[i - 1]
     )
 
-    # Compute speed standard deviation to detect intermittent stops
     speeds = [seg[2] for seg in segments]
     variance = sum((s - avg_speed) ** 2 for s in speeds) / len(speeds)
     speed_std = math.sqrt(variance)
     speed_variance_ratio = (speed_std / avg_speed) if avg_speed > 0 else 0.0
 
-    # Classify Stop-and-Go:
-    # 1. Direct transitions between stationary and moving segments meeting config threshold, OR
-    # 2. Both moving and stationary segments exist with high speed fluctuation
     has_stationary = any(segment_states)
     has_moving = any(not s for s in segment_states)
 
@@ -125,7 +132,6 @@ def classify_track_motion(
     ):
         return VehicleMotionState.STOP_AND_GO
 
-    # Otherwise classify based on average speed
     if avg_speed < stationary_thresh:
         return VehicleMotionState.STATIONARY
     else:
@@ -137,10 +143,7 @@ def prune_track_history(
     current_time: float,
     retention_seconds: float
 ) -> None:
-    """
-    Remove observations older than (current_time - retention_seconds) in-place.
-    Deletes tracks entirely if all their points expire.
-    """
+    """Remove observations older than (current_time - retention_seconds) in-place."""
     cutoff = current_time - retention_seconds
     expired_ids = []
 
@@ -157,44 +160,64 @@ def prune_track_history(
 def determine_congestion_state(
     vehicle_states: Dict[int, VehicleMotionState],
     config: CongestionConfig,
-    analysis_duration: float
+    analysis_duration: float,
+    vehicle_speeds_kmh: Optional[Dict[int, float]] = None
 ) -> Tuple[CongestionState, float, float, float]:
     """
     Evaluate fleet-level congestion state and compute vehicle ratios and confidence.
+    Separates curbside PARKED vehicles from active moving and queuing roadway traffic.
 
     Args:
         vehicle_states: Mapping of track_id to classified VehicleMotionState.
         config: CongestionConfig with evaluation thresholds.
         analysis_duration: Current time span of observations in the sliding window.
+        vehicle_speeds_kmh: Optional mapping of track_id to physical speed in km/h.
 
     Returns:
         Tuple: (CongestionState, confidence, stationary_ratio, moving_ratio)
     """
-    valid_states = [
-        state for state in vehicle_states.values()
-        if state != VehicleMotionState.INSUFFICIENT_DATA
-    ]
+    # Valid tracks excluding insufficient data
+    valid_states = {
+        tid: s for tid, s in vehicle_states.items()
+        if s != VehicleMotionState.INSUFFICIENT_DATA
+    }
     total_valid = len(valid_states)
 
     if total_valid == 0:
         return config.default_state_when_empty, 0.0, 0.0, 0.0
 
-    stationary_count = sum(1 for s in valid_states if s == VehicleMotionState.STATIONARY)
-    moving_count = sum(1 for s in valid_states if s == VehicleMotionState.MOVING)
-    stop_and_go_count = sum(1 for s in valid_states if s == VehicleMotionState.STOP_AND_GO)
+    # Separate curbside parked vehicles from active roadway traffic
+    active_states = [s for s in valid_states.values() if s != VehicleMotionState.PARKED]
+    active_count = len(active_states)
 
-    stationary_ratio = stationary_count / total_valid
-    moving_ratio = moving_count / total_valid
-    stop_and_go_ratio = stop_and_go_count / total_valid
+    # If all visible vehicles are parked at the curb, active roadway is free flow
+    if active_count == 0:
+        return CongestionState.FREE_FLOW, 0.85, 0.0, 1.0
+
+    stationary_count = sum(1 for s in active_states if s in (VehicleMotionState.STATIONARY, VehicleMotionState.QUEUED))
+    moving_count = sum(1 for s in active_states if s == VehicleMotionState.MOVING)
+    stop_and_go_count = sum(1 for s in active_states if s == VehicleMotionState.STOP_AND_GO)
+
+    stationary_ratio = stationary_count / active_count
+    moving_ratio = moving_count / active_count
+    stop_and_go_ratio = stop_and_go_count / active_count
+
+    # Mean fleet physical speed if available
+    fleet_speeds = [
+        vehicle_speeds_kmh[tid]
+        for tid in valid_states
+        if vehicle_speeds_kmh and tid in vehicle_speeds_kmh and vehicle_speeds_kmh[tid] is not None
+    ]
+    fleet_avg_speed = float(np.mean(fleet_speeds)) if fleet_speeds else None
 
     # Decision Logic:
-    # 1. IDLING: majority of tracked vehicles remain stationary
-    if stationary_ratio >= config.idling_stationary_ratio_threshold:
+    # 1. IDLING: majority of active traffic is stationary / queued, or fleet speed is <= 5 km/h
+    if stationary_ratio >= config.idling_stationary_ratio_threshold or (fleet_avg_speed is not None and fleet_avg_speed <= config.idling_max_speed_kmh and stationary_count > 0):
         state = CongestionState.IDLING
-        margin = stationary_ratio - config.idling_stationary_ratio_threshold
+        margin = max(stationary_ratio - config.idling_stationary_ratio_threshold, 0.0)
         base_confidence = 0.70 + (margin * 0.6)
 
-    # 2. STOP_AND_GO: significant alternation or mixed churning traffic
+    # 2. STOP_AND_GO: alternating waves or mixed churning traffic
     elif (
         stop_and_go_ratio >= config.stop_and_go_ratio_threshold
         or (stationary_ratio >= 0.25 and moving_ratio >= 0.25)
@@ -203,13 +226,13 @@ def determine_congestion_state(
         effective_ratio = max(stop_and_go_ratio, min(stationary_ratio, moving_ratio) * 2.0)
         base_confidence = 0.65 + min(0.30, effective_ratio * 0.4)
 
-    # 3. FREE_FLOW: majority of tracked vehicles maintain continuous movement
-    elif moving_ratio >= config.free_flow_moving_ratio_threshold:
+    # 3. FREE_FLOW: continuous movement or high fleet speed
+    elif moving_ratio >= config.free_flow_moving_ratio_threshold or (fleet_avg_speed is not None and fleet_avg_speed >= config.free_flow_min_speed_kmh):
         state = CongestionState.FREE_FLOW
-        margin = moving_ratio - config.free_flow_moving_ratio_threshold
+        margin = max(moving_ratio - config.free_flow_moving_ratio_threshold, 0.0)
         base_confidence = 0.70 + (margin * 0.6)
 
-    # 4. Fallback when ratios are mixed below specific thresholds
+    # 4. Fallback plurality
     else:
         if stationary_ratio > moving_ratio and stationary_ratio > stop_and_go_ratio:
             state = CongestionState.IDLING
@@ -222,7 +245,7 @@ def determine_congestion_state(
             base_confidence = 0.50 + (stop_and_go_ratio * 0.2)
 
     # Scale confidence by sample size and temporal window fullness
-    size_factor = min(1.0, total_valid / max(1, config.min_vehicles_for_analysis))
+    size_factor = min(1.0, active_count / max(1, config.min_vehicles_for_analysis))
     temporal_factor = min(1.0, analysis_duration / max(0.1, config.temporal_window_seconds))
 
     final_confidence = min(1.0, max(0.0, base_confidence * (0.4 + 0.3 * size_factor + 0.3 * temporal_factor)))
@@ -236,22 +259,13 @@ def determine_congestion_state(
 
 class CongestionAnalyzer:
     """
-    Standalone Congestion Analyzer.
-
-    Consumes tracked vehicle center coordinates over time, retains a temporal
-    sliding window (typically 5-10s), and infers traffic flow state:
+    Standalone Congestion Analyzer. Consumes tracked vehicle centers, physical
+    speeds, and kinematics over time, and infers traffic flow state:
     FREE_FLOW, STOP_AND_GO, or IDLING.
     """
 
     def __init__(self, config: Optional[CongestionConfig] = None) -> None:
-        """
-        Initialize the analyzer with a configurable settings object.
-
-        Args:
-            config: Optional CongestionConfig instance. If None, default thresholds are used.
-        """
         self.config: CongestionConfig = config if config is not None else CongestionConfig()
-        # track_id -> deque of observation dicts
         self._tracks: Dict[int, deque] = defaultdict(deque)
         self._latest_timestamp: float = 0.0
         self._oldest_active_timestamp: float = 0.0
@@ -259,16 +273,7 @@ class CongestionAnalyzer:
     def update(self, observations: List[Dict[str, Any]]) -> None:
         """
         Ingest observations for the current time step.
-
-        Each observation dictionary must contain:
-        {
-            "track_id": int,
-            "class_name": str,
-            "timestamp": float,
-            "center": [x, y]
-        }
-
-        Observations outside target classes or with invalid structures are safely ignored.
+        Supports 'speed_kmh', 'x_rel', 'y_rel', 'ego_speed_mps', and 'motion_state'.
         """
         if not observations:
             return
@@ -277,7 +282,6 @@ class CongestionAnalyzer:
             if not self._is_valid_observation(obs):
                 continue
 
-            # Check class filtering if enabled
             if self.config.target_classes is not None:
                 cls_name = str(obs.get("class_name", "")).strip().lower()
                 if cls_name not in self.config.target_classes:
@@ -294,14 +298,18 @@ class CongestionAnalyzer:
                 "track_id": track_id,
                 "class_name": str(obs.get("class_name", "")),
                 "timestamp": ts,
-                "center": center
+                "center": center,
+                "speed_kmh": obs.get("speed_kmh"),
+                "x_rel": obs.get("x_rel"),
+                "y_rel": obs.get("y_rel"),
+                "ego_speed_mps": obs.get("ego_speed_mps", 0.0),
+                "motion_state": obs.get("motion_state"),
             }
 
             self._tracks[track_id].append(cleaned_obs)
             if ts > self._latest_timestamp:
                 self._latest_timestamp = ts
 
-        # Prune older history beyond safety buffer to avoid unbounded memory growth
         prune_track_history(
             self._tracks,
             current_time=self._latest_timestamp,
@@ -309,36 +317,27 @@ class CongestionAnalyzer:
         )
 
     def get_congestion_state(self) -> Dict[str, Any]:
-        """
-        Compute and return the congestion state within the configured temporal window.
-
-        Returns:
-            Dict matching requested schema:
-            {
-                "state": "FREE_FLOW | STOP_AND_GO | IDLING",
-                "confidence": float,
-                "tracked_vehicle_count": int,
-                "stationary_vehicle_ratio": float,
-                "moving_vehicle_ratio": float,
-                "analysis_duration_seconds": float
-            }
-        """
+        """Compute and return the congestion state within the sliding temporal window."""
         if not self._tracks or self._latest_timestamp <= 0.0:
             return {
                 "state": self.config.default_state_when_empty.value,
                 "confidence": 0.0,
                 "tracked_vehicle_count": 0,
+                "active_vehicle_count": 0,
+                "parked_vehicle_count": 0,
+                "queued_vehicle_count": 0,
                 "stationary_vehicle_ratio": 0.0,
                 "moving_vehicle_ratio": 0.0,
+                "fleet_avg_speed_kmh": 0.0,
                 "analysis_duration_seconds": 0.0,
             }
 
         window_start = self._latest_timestamp - self.config.temporal_window_seconds
         vehicle_states: Dict[int, VehicleMotionState] = {}
+        vehicle_speeds: Dict[int, float] = {}
         oldest_seen = self._latest_timestamp
 
         for track_id, history in self._tracks.items():
-            # Filter observations within current temporal window
             window_obs = [obs for obs in history if obs["timestamp"] >= window_start]
             if not window_obs:
                 continue
@@ -347,28 +346,37 @@ class CongestionAnalyzer:
             state = classify_track_motion(window_obs, self.config)
             vehicle_states[track_id] = state
 
-        # Compute active analysis duration within window
+            speeds = [obs["speed_kmh"] for obs in window_obs if obs.get("speed_kmh") is not None]
+            if speeds:
+                vehicle_speeds[track_id] = float(np.mean(speeds))
+
         analysis_duration = max(0.0, self._latest_timestamp - oldest_seen)
 
-        # Evaluate fleet-level congestion
         state, confidence, stationary_ratio, moving_ratio = determine_congestion_state(
             vehicle_states=vehicle_states,
             config=self.config,
-            analysis_duration=analysis_duration
+            analysis_duration=analysis_duration,
+            vehicle_speeds_kmh=vehicle_speeds
         )
 
-        # Count total active tracks evaluated in window
-        valid_track_count = sum(
-            1 for s in vehicle_states.values()
-            if s != VehicleMotionState.INSUFFICIENT_DATA
-        )
+        valid_tracks = [s for s in vehicle_states.values() if s != VehicleMotionState.INSUFFICIENT_DATA]
+        active_tracks = [s for s in valid_tracks if s != VehicleMotionState.PARKED]
+        parked_count = sum(1 for s in valid_tracks if s == VehicleMotionState.PARKED)
+        queued_count = sum(1 for s in valid_tracks if s == VehicleMotionState.QUEUED)
+
+        all_speeds = list(vehicle_speeds.values())
+        fleet_speed = round(float(np.mean(all_speeds)), 2) if all_speeds else 0.0
 
         return {
             "state": state.value,
             "confidence": confidence,
-            "tracked_vehicle_count": valid_track_count,
+            "tracked_vehicle_count": len(valid_tracks),
+            "active_vehicle_count": len(active_tracks),
+            "parked_vehicle_count": parked_count,
+            "queued_vehicle_count": queued_count,
             "stationary_vehicle_ratio": stationary_ratio,
             "moving_vehicle_ratio": moving_ratio,
+            "fleet_avg_speed_kmh": fleet_speed,
             "analysis_duration_seconds": round(analysis_duration, 2),
         }
 
@@ -391,7 +399,6 @@ class CongestionAnalyzer:
         except ValueError:
             pass
 
-        # Try parsing datetime formats
         from datetime import datetime
         formats = [
             "%Y-%m-%d %H:%M:%S.%f",

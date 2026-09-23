@@ -68,17 +68,30 @@ class Test360PipelineFeatures(unittest.TestCase):
 
         self.assertTrue(PipelinePanoStitcher.is_multi_lens_session(session_path))
 
-    def test_state_event_columns_definition(self):
-        """Verify STATE_EVENT_COLUMNS contains all required fields."""
-        required = [
-            "run_folder", "start_time_sec", "end_time_sec",
-            "start_timestamp_local", "end_timestamp_local",
-            "latitude", "longitude", "state", "confidence",
-            "tracked_vehicle_count", "vehicles", "vehicle_counts_by_class",
-            "stationary_vehicle_ratio", "moving_vehicle_ratio"
-        ]
-        for col in required:
-            self.assertIn(col, STATE_EVENT_COLUMNS)
+    def test_imu_gps_matcher_telemetry_interpolation(self):
+        """Verify IMU get_telemetry extracts ego speed and heading."""
+        sample_csv = os.path.join(self.temp_dir, "test_imu_telemetry.csv")
+        with open(sample_csv, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["t_rel_s", "gnss_latitude", "gnss_longitude", "speed_mps", "yaw_deg", "timestamp_local", "timestamp_utc"])
+            writer.writerow([0.0, "12.704610", "80.145750", 10.0, 90.0, "2026-01-31 12:15:29.000", "2026-01-31 06:45:29.000"])
+            writer.writerow([2.0, "12.704630", "80.145770", 20.0, 100.0, "2026-01-31 12:15:31.000", "2026-01-31 06:45:31.000"])
+
+        matcher = IMUGPSMatcher(sample_csv)
+        self.assertTrue(matcher.loaded)
+
+        # Query at 1.0s (midpoint)
+        lat, lon, ego_spd, ego_yaw, ts_loc, _ = matcher.get_telemetry(1.0)
+        self.assertAlmostEqual(ego_spd, 15.0, delta=1.0)
+        self.assertAlmostEqual(ego_yaw, 95.0, delta=1.0)
+
+    def test_standardized_and_congestion_columns(self):
+        """Verify STANDARDIZED_TRACK_COLUMNS and CONGESTION_SUMMARY_COLUMNS include physical speed and kinematics."""
+        from TRAFFIC_ANALYTICS.traffic_config import CONGESTION_SUMMARY_COLUMNS, STANDARDIZED_TRACK_COLUMNS
+        for col in ["speed_kmh", "motion_state", "ground_distance_m", "ego_speed_mps", "ego_yaw_deg"]:
+            self.assertIn(col, STANDARDIZED_TRACK_COLUMNS)
+        for col in ["fleet_avg_speed_kmh", "active_vehicle_count", "parked_vehicle_count"]:
+            self.assertIn(col, CONGESTION_SUMMARY_COLUMNS)
 
 
 if __name__ == "__main__":

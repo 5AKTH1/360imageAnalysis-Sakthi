@@ -135,6 +135,62 @@ class TestTrafficAnalyticsPipeline(unittest.TestCase):
             )
             self.assertIn(canonical, CANONICAL_VEHICLE_CATEGORIES)
 
+    def test_track_healing(self):
+        """Verify that broken tracks across frames are merged by _heal_broken_tracks."""
+        if not os.path.exists(DEFAULT_VEHICLE_MODEL_PATH):
+            self.skipTest("best.pt not found on system.")
+
+        pipeline = TrafficAnalyticsPipeline(model_path=DEFAULT_VEHICLE_MODEL_PATH)
+        # Track 1 appears in frames 0..10, disappears, Track 2 appears in frames 15..25 near the same location
+        frame_cache = {
+            0: [{"id": 1, "box": [100, 200, 200, 300], "class_name": "cars"}],
+            10: [{"id": 1, "box": [105, 205, 205, 305], "class_name": "cars"}],
+            15: [{"id": 2, "box": [110, 210, 210, 310], "class_name": "cars"}],
+            25: [{"id": 2, "box": [115, 215, 215, 315], "class_name": "cars"}],
+        }
+
+        healed_cache, remap = pipeline._heal_broken_tracks(frame_cache, max_gap_frames=10, max_dist_pixels=50.0)
+        self.assertIn(2, remap)
+        self.assertEqual(remap[2], 1)
+        # Verify that all frame detections now use ID 1
+        for f_idx in healed_cache:
+            for det in healed_cache[f_idx]:
+                self.assertEqual(det["id"], 1)
+
+    def test_parse_selection_indices(self):
+        """Verify parsing of user selection strings (single, ranges, lists, all)."""
+        from TRAFFIC_ANALYTICS.uvh26_benchmark import parse_selection_indices
+
+        items = ["folder_a", "folder_b", "folder_c", "folder_d", "folder_e"]
+
+        # Default / empty returns first item
+        self.assertEqual(parse_selection_indices("", items), ["folder_a"])
+        self.assertEqual(parse_selection_indices("   ", items), ["folder_a"])
+
+        # All keywords
+        self.assertEqual(parse_selection_indices("all", items), items)
+        self.assertEqual(parse_selection_indices("a", items), items)
+        self.assertEqual(parse_selection_indices("*", items), items)
+
+        # Single index
+        self.assertEqual(parse_selection_indices("1", items), ["folder_a"])
+        self.assertEqual(parse_selection_indices("3", items), ["folder_c"])
+
+        # Comma / space separated
+        self.assertEqual(parse_selection_indices("1, 3", items), ["folder_a", "folder_c"])
+        self.assertEqual(parse_selection_indices("2, 4, 5", items), ["folder_b", "folder_d", "folder_e"])
+
+        # Ranges
+        self.assertEqual(parse_selection_indices("1-3", items), ["folder_a", "folder_b", "folder_c"])
+        self.assertEqual(parse_selection_indices("2-4", items), ["folder_b", "folder_c", "folder_d"])
+
+        # Combined range and list
+        self.assertEqual(parse_selection_indices("1-2, 5", items), ["folder_a", "folder_b", "folder_e"])
+
+        # Out-of-bounds gracefully handled
+        self.assertEqual(parse_selection_indices("99", items), ["folder_a"])
+
 
 if __name__ == "__main__":
     unittest.main()
+

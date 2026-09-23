@@ -186,15 +186,27 @@ Each `<run_folder>_<STATE>_events.csv` contains:
 ```powershell
 python TRAFFIC_ANALYTICS\traffic_pipeline.py
 ```
-Supports entering a multi-lens run directory (e.g., `E:\MUMMAS DATA COLLECTION-1080p\31012026\CAMERA\run_...`), an ancestor directory, or a single video file. Automatically stitches all 6 lenses and discovers sibling IMU GPS telemetry.
+Supports entering a multi-lens run directory (e.g., `D:\MUMMAS\31012026\CAMERA\run_20260131_121529_5450`), an ancestor directory (e.g., `D:\MUMMAS\31012026\CAMERA`), or a single video file.
 
-#### CLI Mode:
+When multiple folders or sessions are detected, you are presented with clean options:
+- **`[1] Run ALL detected folders/sessions (N total) [DEFAULT]`**: Automatically processes all discovered runs in batch mode, generating per-session folders and an aggregated `batch_traffic_summary.csv`.
+- **`[2] Select specific folder(s) to run`**: Displays the detected sessions and accepts single numbers (`1`), lists (`1, 3, 5`), ranges (`1-3`), or `all`.
+
+#### CLI Batch & Targeted Execution:
 ```powershell
+# Run ALL discovered sessions in batch mode:
 python TRAFFIC_ANALYTICS\traffic_pipeline.py `
-    --video "E:\MUMMAS DATA COLLECTION-1080p\31012026\CAMERA\run_20260131_121529_5450" `
+    --video "D:\MUMMAS\31012026\CAMERA" `
     --output-dir "TRAFFIC_ANALYTICS\output" `
     --duration 60s `
-    --save-video
+    --all
+
+# Run a specific selection of sessions (e.g. sessions 1 to 3 and 5):
+python TRAFFIC_ANALYTICS\traffic_pipeline.py `
+    --video "D:\MUMMAS\31012026\CAMERA" `
+    --output-dir "TRAFFIC_ANALYTICS\output" `
+    --duration 60s `
+    --select "1-3, 5"
 ```
 
 ---

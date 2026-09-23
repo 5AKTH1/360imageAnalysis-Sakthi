@@ -1,21 +1,24 @@
 """
-Separate Traffic Analytics Pipeline with 360° Panoramic Stitching & IMU GPS Integration.
+Standalone Traffic Analytics Pipeline with Native PIPELINE 360° Stitching & Physical Kinematics.
 
-Runs vehicle detection and tracking using best.pt (YOLO), aggregates counts across
-8 canonical vehicle categories, calculates Heavy Vehicle Percentage, maps GNSS/IMU coordinates,
-and evaluates traffic congestion states (FREE_FLOW, STOP_AND_GO, IDLING).
+Runs vehicle detection and tracking using YOLO, cleanses data (swallowed box rejection,
+ego-masking, cylindrical seam wrap-around), applies temporal track healing, performs
+ground-plane spherical unprojection with continuous IMU telemetry to compute physical
+ground speeds (km/h), separates parked vs. active queuing vehicles, calculates heavy vehicle
+percentage across the 8 canonical categories, and evaluates HCM-aligned traffic congestion states.
 
 Organizes state-specific events and snapshots into dedicated folders:
     - output/congestion_categories/STOP_AND_GO/<run_folder>/
     - output/congestion_categories/IDLING/<run_folder>/
     - output/congestion_categories/FREE_FLOW/<run_folder>/
 
-DOES NOT modify FINAL_sample.py or existing pipeline files.
+DOES NOT modify FINAL_sample.py or files outside TRAFFIC_ANALYTICS.
 """
 
 import argparse
 import csv
 import json
+import math
 import os
 import sys
 import time
@@ -43,13 +46,24 @@ if __package__ is None or __package__ == "":
         STATE_EVENT_COLUMNS,
         CongestionState,
         TrafficConfig,
+        VehicleMotionState,
         calculate_heavy_vehicle_percentage,
         map_raw_class_to_canonical,
+    )
+    from TRAFFIC_ANALYTICS.traffic_geometry import (
+        calculate_physical_speed_kmh,
+        classify_track_kinematics,
+        equirectangular_to_ground_plane,
+        filter_swallowed_boxes,
+        get_dynamic_confidence_threshold,
+        is_inside_ego_polygon,
+        merge_cylindrical_seam_boxes,
     )
     from TRAFFIC_ANALYTICS.uvh26_benchmark import (
         ConsoleUI,
         discover_video_files,
         parse_duration_string,
+        parse_selection_indices,
     )
 else:
     from .congestion import CongestionAnalyzer
@@ -64,13 +78,24 @@ else:
         STATE_EVENT_COLUMNS,
         CongestionState,
         TrafficConfig,
+        VehicleMotionState,
         calculate_heavy_vehicle_percentage,
         map_raw_class_to_canonical,
+    )
+    from .traffic_geometry import (
+        calculate_physical_speed_kmh,
+        classify_track_kinematics,
+        equirectangular_to_ground_plane,
+        filter_swallowed_boxes,
+        get_dynamic_confidence_threshold,
+        is_inside_ego_polygon,
+        merge_cylindrical_seam_boxes,
     )
     from .uvh26_benchmark import (
         ConsoleUI,
         discover_video_files,
         parse_duration_string,
+        parse_selection_indices,
     )
 
 try:
@@ -83,17 +108,25 @@ except ImportError:
 
 class TrafficAnalyticsPipeline:
     """
-    Independent pipeline for vehicle counting, heavy vehicle ratio,
-    GPS spatial synchronization, and congestion analytics on 360° panoramic / street video feeds.
+    Independent pipeline for vehicle counting, physical speed estimation (km/h),
+    parked vs. moving classification, heavy vehicle ratio, GPS spatial synchronization,
+    and congestion analytics on 360° panoramic feeds.
     """
 
     def __init__(
         self,
         model_path: Optional[str] = None,
-        config: Optional[TrafficConfig] = None
+        config: Optional[TrafficConfig] = None,
+        output_dir: Optional[str] = None,
+        target_fps: Optional[float] = None,
+        save_video: bool = True,
+        **kwargs: Any,
     ) -> None:
         self.config: TrafficConfig = config if config is not None else TrafficConfig()
         self.model_path = model_path if model_path else self.config.model_path
+        self._default_output_dir = output_dir or "output"
+        self._target_fps = target_fps
+        self._save_video = save_video
 
         if YOLO is None:
             raise ImportError("The 'ultralytics' package is required to run TrafficAnalyticsPipeline.")
@@ -108,7 +141,7 @@ class TrafficAnalyticsPipeline:
         self.device = "cuda:0" if (torch and torch.cuda.is_available()) else "cpu"
         print(f"[INFO] Hardware Acceleration Device: {self.device}")
 
-        # Resolve tracker configuration (bytetrack is standard, fast, and stable)
+        # Resolve tracker configuration
         self.tracker_config = "bytetrack.yaml"
 
         # Bounding box color palette for visual HUD
@@ -133,6 +166,106 @@ class TrafficAnalyticsPipeline:
         base[:, 1] *= scale_y
         return np.int32(base)
 
+    def _heal_broken_tracks(
+        self,
+        frame_cache: Dict[int, List[Dict[str, Any]]],
+        max_gap_frames: int = 45,
+        max_dist_pixels: float = 150.0
+    ) -> Tuple[Dict[int, List[Dict[str, Any]]], Dict[int, int]]:
+        """
+        Merge fractured ByteTrack IDs caused by momentary occlusions or seam boundaries.
+        Matches ended tracks with newly starting tracks within temporal and spatial gates.
+        """
+        tracks: Dict[int, Dict[str, Any]] = {}
+        sorted_frames = sorted(frame_cache.keys())
+
+        for f_idx in sorted_frames:
+            for det in frame_cache[f_idx]:
+                tid = det["id"]
+                box = det["box"]
+                lbl = det["class_name"]
+                if tid not in tracks:
+                    tracks[tid] = {
+                        "start_f": f_idx,
+                        "end_f": f_idx,
+                        "start_box": box,
+                        "end_box": box,
+                        "class_votes": [lbl],
+                    }
+                else:
+                    tracks[tid]["end_f"] = f_idx
+                    tracks[tid]["end_box"] = box
+                    tracks[tid]["class_votes"].append(lbl)
+
+        sorted_ids = sorted(tracks.keys(), key=lambda x: tracks[x]["start_f"])
+        remap_dict: Dict[int, int] = {}
+
+        def get_center(box):
+            return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
+
+        def get_primary_class(votes):
+            return Counter(votes).most_common(1)[0][0]
+
+        for i in range(len(sorted_ids)):
+            id_b = sorted_ids[i]
+            if id_b in remap_dict:
+                continue
+
+            track_b = tracks[id_b]
+            class_b = get_primary_class(track_b["class_votes"])
+            center_b = get_center(track_b["start_box"])
+
+            best_match = None
+            min_dist = float("inf")
+
+            for j in range(i - 1, -1, -1):
+                id_a = sorted_ids[j]
+                while id_a in remap_dict:
+                    id_a = remap_dict[id_a]
+                if id_a == id_b:
+                    continue
+
+                track_a = tracks[id_a]
+                gap = track_b["start_f"] - track_a["end_f"]
+
+                if gap <= 0 or gap > max_gap_frames:
+                    continue
+
+                class_a = get_primary_class(track_a["class_votes"])
+                if class_a != class_b:
+                    is_heavy_a = class_a in ("bus", "trucks")
+                    is_heavy_b = class_b in ("bus", "trucks")
+                    if not (is_heavy_a and is_heavy_b):
+                        continue
+
+                center_a = get_center(track_a["end_box"])
+                dist = math.hypot(center_a[0] - center_b[0], center_a[1] - center_b[1])
+
+                if dist < max_dist_pixels and dist < min_dist:
+                    min_dist = dist
+                    best_match = id_a
+
+            if best_match is not None:
+                remap_dict[id_b] = best_match
+                tracks[best_match]["end_f"] = track_b["end_f"]
+                tracks[best_match]["end_box"] = track_b["end_box"]
+                tracks[best_match]["class_votes"].extend(track_b["class_votes"])
+
+        if remap_dict:
+            print(f"[INFO] Healed and consolidated {len(remap_dict)} fractured track IDs.")
+
+        # Apply remappings in-place to frame_cache
+        for f_idx in frame_cache:
+            for det in frame_cache[f_idx]:
+                tid = det["id"]
+                if tid in remap_dict:
+                    parent = tid
+                    while parent in remap_dict:
+                        parent = remap_dict[parent]
+                    det["id"] = parent
+
+        return frame_cache, remap_dict
+
     def process_video(
         self,
         video_path: str,
@@ -144,17 +277,6 @@ class TrafficAnalyticsPipeline:
     ) -> Dict[str, Any]:
         """
         Run end-to-end traffic analytics on input video or multi-lens session.
-
-        Args:
-            video_path: Path to input .mp4 video file or multi-lens session directory.
-            output_dir: Directory where outputs will be saved.
-            runtime_folder: Identifier for this video run.
-            duration_seconds: Max duration to process in seconds.
-            save_annotated_video: Whether to write rendered video with analytics overlay.
-            target_fps: Optional target FPS for sampling / stitching multi-lens data.
-
-        Returns:
-            Dict containing full analytics summary.
         """
         if not os.path.exists(video_path):
             raise FileNotFoundError(f"Input path not found: {video_path}")
@@ -172,7 +294,6 @@ class TrafficAnalyticsPipeline:
             is_multi_lens = True
             session_dir = norm_vpath
         else:
-            # Check ancestors if video_path is a file inside a multi-lens run
             p_check = norm_vpath
             for _ in range(3):
                 p_check = os.path.dirname(p_check)
@@ -187,13 +308,15 @@ class TrafficAnalyticsPipeline:
             resolved_folder = runtime_folder or os.path.basename(session_dir)
             source_label = session_dir
             print(f"[INFO] Multi-Lens 360 Session Detected: {session_dir}")
-            print(f"[INFO] Running native PIPELINE extraction, undistortion, and stitching...")
+            print(f"[INFO] Running native PIPELINE extraction, undistortion, and SIFT stitching...")
             stitched_video_path = PipelinePanoStitcher.stitch_session_video(
                 session_dir=session_dir,
                 output_dir=output_dir,
                 duration_sec=duration_seconds,
                 start_sec=0.0,
                 target_fps=target_fps,
+                run_sift=True,
+                keep_cache=False,  # Auto-cleanup cache
             )
             video_to_process = stitched_video_path
         else:
@@ -211,7 +334,7 @@ class TrafficAnalyticsPipeline:
         is_panoramic = (height / width) <= 0.55 or is_multi_lens
 
         # -------------------------------------------------------------
-        # 2. Auto-discover and Sync IMU GPS Telemetry
+        # 2. Auto-discover and Sync IMU GPS Telemetry with Spline Interpolator
         # -------------------------------------------------------------
         search_target = session_dir if is_multi_lens else norm_vpath
         imu_csv_path = IMUGPSMatcher.auto_discover_imu_file(search_target)
@@ -221,7 +344,7 @@ class TrafficAnalyticsPipeline:
             imu_matcher = IMUGPSMatcher(imu_csv_path)
             print(f"[INFO] Synced IMU GPS Telemetry: {os.path.basename(imu_csv_path)} ({len(imu_matcher.t_rel_list)} points)")
         else:
-            print("[INFO] No matching IMU GPS telemetry found. Latitude/Longitude will remain empty.")
+            print("[INFO] No matching IMU GPS telemetry found. Latitude/Longitude and ego-speed will use fallback.")
 
         target_frames = (
             min(total_frames, int(duration_seconds * fps))
@@ -229,7 +352,7 @@ class TrafficAnalyticsPipeline:
             else total_frames
         )
 
-        sky_y_limit = int(height * 0.08)
+        sky_y_limit = int(height * self.config.sky_y_ratio)
         ego_polygon = self._setup_ego_polygon(width, height)
 
         video_writer = None
@@ -241,33 +364,30 @@ class TrafficAnalyticsPipeline:
         print(f"\n[INFO] Starting Traffic Analytics for: {resolved_folder}")
         print(f"       Resolution: {width}x{height} | FPS: {fps:.2f} | Frames to process: {target_frames} / {total_frames}")
 
-        # Tracking state
-        history_map = defaultdict(list)     # track_id -> list of canonical classes
-        standardized_rows: List[Dict[str, Any]] = []
-        per_frame_counts: List[int] = []
-        frame_snapshots: List[Tuple[float, bytes]] = []  # (playback_seconds, jpeg_bytes)
+        frame_cache: Dict[int, List[Dict[str, Any]]] = {}
+        frame_snapshots: List[Tuple[float, bytes]] = []
         frame_idx = 0
         start_wall_time = time.perf_counter()
 
-        # Rolling Congestion Analyzer
-        congestion_analyzer = CongestionAnalyzer(config=self.config)
+        # Rolling Congestion Analyzer for real-time HUD
+        rt_congestion_analyzer = CongestionAnalyzer(config=self.config)
 
         # -------------------------------------------------------------
-        # PASS 1: Video Tracking & Frame Inference
+        # PASS 1: Video Tracking, Data Cleansing, & Geometry Unprojection
         # -------------------------------------------------------------
         while frame_idx < target_frames:
             ret, frame = cap.read()
-
             if not ret or frame is None:
                 break
 
             playback_seconds = round(frame_idx / fps, 3)
             timestamp_str = f"{playback_seconds:.3f}"
 
-            # Query real-world GPS coordinates
-            current_lat, current_lon, current_ts_local, current_ts_utc = ("", "", "", "")
+            # Query interpolated telemetry
             if imu_matcher is not None:
-                current_lat, current_lon, current_ts_local, current_ts_utc = imu_matcher.lookup(playback_seconds)
+                current_lat, current_lon, ego_spd, ego_yaw, current_ts_local, current_ts_utc = imu_matcher.get_telemetry(playback_seconds)
+            else:
+                current_lat, current_lon, ego_spd, ego_yaw, current_ts_local, current_ts_utc = ("", "", 0.0, 0.0, "", "")
 
             # Run YOLO Tracking with persistent ID retention
             results = self.model.track(
@@ -281,8 +401,7 @@ class TrafficAnalyticsPipeline:
                 device=self.device,
             )[0]
 
-            frame_observations = []
-            frame_drawn_boxes = []
+            raw_frame_detections: List[Dict[str, Any]] = []
 
             if results.boxes is not None and results.boxes.id is not None:
                 boxes = results.boxes.xyxy.cpu().numpy().astype(float)
@@ -291,86 +410,106 @@ class TrafficAnalyticsPipeline:
                 confs = results.boxes.conf.cpu().tolist()
 
                 for box, t_id, cls_idx, conf in zip(boxes, ids, clss, confs):
-                    # 1. Sky filter
+                    # 1. Sky / Horizon filter
                     if box[3] < sky_y_limit:
                         continue
 
-                    # 2. Ego-vehicle exclusion filter
-                    if is_panoramic:
-                        check_y = int(box[3] - ((box[3] - box[1]) * 0.1))
-                        bottom_center = (int((box[0] + box[2]) / 2), check_y)
-                        if cv2.pointPolygonTest(ego_polygon, bottom_center, False) >= 0:
-                            continue
-                    else:
-                        # For single-lens perspective imagery, ignore detections on camera mount bumper
-                        if box[3] > height * 0.98:
-                            continue
+                    # 2. Dynamic Ego-Vehicle exclusion polygon
+                    if is_panoramic and is_inside_ego_polygon(box, ego_polygon):
+                        continue
+                    elif not is_panoramic and box[3] > height * 0.98:
+                        continue
 
                     raw_label = self.model.names.get(cls_idx, "")
                     canonical_class = map_raw_class_to_canonical(raw_label)
                     if not canonical_class:
                         continue
 
-                    history_map[t_id].append(canonical_class)
+                    # 3. Distance-adaptive confidence gating
+                    req_conf = get_dynamic_confidence_threshold(
+                        bbox_bottom_y=box[3],
+                        label=canonical_class,
+                        img_h=height,
+                        sky_y_limit=sky_y_limit,
+                        conf_far=self.config.conf_far,
+                        conf_close=self.config.conf_close,
+                    )
+                    if conf < req_conf:
+                        continue
 
                     center_x = round((box[0] + box[2]) / 2.0, 2)
                     center_y = round((box[1] + box[3]) / 2.0, 2)
 
-                    row = {
-                        "timestamp": timestamp_str,
-                        "frame_number": frame_idx,
-                        "runtime_folder": resolved_folder,
-                        "video_name": os.path.basename(source_label),
-                        "track_id": str(t_id),
+                    # 4. Equirectangular Ground-Plane Projection
+                    dist_m, x_rel, y_rel, _, _ = equirectangular_to_ground_plane(
+                        center_x=center_x,
+                        center_y=center_y,
+                        img_w=width,
+                        img_h=height,
+                        camera_height=self.config.camera_height_meters,
+                    )
+
+                    raw_frame_detections.append({
+                        "id": t_id,
+                        "box": [float(box[0]), float(box[1]), float(box[2]), float(box[3])],
                         "class_name": canonical_class,
-                        "confidence": round(float(conf), 3),
-                        "x1": round(float(box[0]), 2),
-                        "y1": round(float(box[1]), 2),
-                        "x2": round(float(box[2]), 2),
-                        "y2": round(float(box[3]), 2),
+                        "raw_label": raw_label,
+                        "conf": round(float(conf), 3),
                         "center_x": center_x,
                         "center_y": center_y,
+                        "ground_dist_m": dist_m,
+                        "x_rel": x_rel,
+                        "y_rel": y_rel,
                         "playback_seconds": playback_seconds,
                         "latitude": current_lat,
                         "longitude": current_lon,
-                    }
-                    standardized_rows.append(row)
-
-                    frame_observations.append({
-                        "track_id": t_id,
-                        "class_name": canonical_class,
-                        "timestamp": playback_seconds,
-                        "center": [center_x, center_y],
+                        "ego_speed_mps": ego_spd,
+                        "ego_yaw_deg": ego_yaw,
                     })
 
-                    frame_drawn_boxes.append({
-                        "box": box.astype(int),
-                        "id": t_id,
-                        "class_name": canonical_class,
-                        "conf": conf,
-                    })
+            # 5. Data Cleansing Filters: IoA Swallowed Boxes & Cylindrical Seam Wrap-Around
+            cleansed_detections = filter_swallowed_boxes(
+                raw_frame_detections,
+                ioa_threshold=self.config.swallowed_box_ioa_threshold
+            )
+            cleansed_detections = merge_cylindrical_seam_boxes(
+                cleansed_detections,
+                img_w=width,
+                margin_ratio=self.config.seam_wrap_margin_ratio
+            )
 
-            # Record per-frame observation count for vehicle density calculation
-            per_frame_counts.append(len(frame_observations))
+            frame_cache[frame_idx] = cleansed_detections
 
-            # Update rolling congestion engine
-            congestion_analyzer.update(frame_observations)
-            current_state = congestion_analyzer.get_congestion_state()
+            # Update rolling real-time congestion state for HUD
+            rt_observations = [
+                {
+                    "track_id": d["id"],
+                    "class_name": d["class_name"],
+                    "timestamp": playback_seconds,
+                    "center": [d["center_x"], d["center_y"]],
+                    "x_rel": d["x_rel"],
+                    "y_rel": d["y_rel"],
+                    "ego_speed_mps": ego_spd,
+                }
+                for d in cleansed_detections
+            ]
+            rt_congestion_analyzer.update(rt_observations)
+            current_state = rt_congestion_analyzer.get_congestion_state()
 
-            # Render visual bounding boxes on frame for video writer and snapshot cache
-            for dbox in frame_drawn_boxes:
-                b = dbox["box"]
-                c_name = dbox["class_name"]
-                t_id = dbox["id"]
-                cnf = dbox["conf"]
+            # Render visual bounding boxes & HUD
+            for d in cleansed_detections:
+                b = [int(v) for v in d["box"]]
+                c_name = d["class_name"]
+                t_id = d["id"]
+                cnf = d["conf"]
                 color = self.class_colors.get(c_name, (0, 255, 0))
                 cv2.rectangle(frame, (b[0], b[1]), (b[2], b[3]), color, 2)
                 cv2.putText(
                     frame,
-                    f"#{t_id} {c_name} {cnf:.2f}",
+                    f"#{t_id} {c_name} {cnf:.2f} ({d['ground_dist_m']:.1f}m)",
                     (b[0], max(20, b[1] - 8)),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5,
+                    0.48,
                     color,
                     2
                 )
@@ -378,9 +517,9 @@ class TrafficAnalyticsPipeline:
             if is_panoramic:
                 cv2.polylines(frame, [ego_polygon], isClosed=True, color=(0, 0, 255), thickness=2)
 
-            # Draw top analytics HUD banner
-            cv2.rectangle(frame, (10, 10), (580, 215), (0, 0, 0), -1)
-            cv2.putText(frame, "360 TRAFFIC CONGESTION & TRACKING", (20, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2)
+            # Top HUD banner
+            cv2.rectangle(frame, (10, 10), (620, 225), (0, 0, 0), -1)
+            cv2.putText(frame, "360 TRAFFIC CONGESTION & ANALYTICS", (20, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2)
             state_color = (
                 (0, 255, 0) if current_state["state"] == "FREE_FLOW"
                 else ((0, 165, 255) if current_state["state"] == "STOP_AND_GO" else (0, 0, 255))
@@ -390,27 +529,27 @@ class TrafficAnalyticsPipeline:
                 f"Congestion State : {current_state['state']} ({current_state['confidence']:.2f})",
                 (20, 65),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.58,
+                0.55,
                 state_color,
                 2
             )
-            cur_avg_dens = np.mean(per_frame_counts) if per_frame_counts else 0.0
             cv2.putText(
                 frame,
-                f"Vehicle Density  : {len(frame_observations)} veh/img (Avg: {cur_avg_dens:.2f})",
+                f"Active Vehicles  : {len(cleansed_detections)} veh visible",
                 (20, 95),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.55,
+                0.52,
                 (255, 255, 255),
                 1
             )
+            ego_spd_kmh = ego_spd * 3.6
             cv2.putText(
                 frame,
-                f"Total Unique Veh : {len(history_map)} tracked",
+                f"Host Vehicle Ego : {ego_spd_kmh:.1f} km/h (Yaw: {ego_yaw:.1f}°)",
                 (20, 125),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.55,
-                (255, 255, 255),
+                0.52,
+                (0, 255, 200),
                 1
             )
             gps_display = f"Lat {current_lat}, Lon {current_lon}" if current_lat and current_lon else "Searching GNSS/IMU..."
@@ -419,16 +558,16 @@ class TrafficAnalyticsPipeline:
                 f"GPS Coordinates  : {gps_display}",
                 (20, 155),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.50,
-                (0, 255, 200),
+                0.48,
+                (200, 255, 255),
                 1
             )
             cv2.putText(
                 frame,
-                f"Frame: {frame_idx:05d} | Time: {timestamp_str}s",
+                f"Frame: {frame_idx:05d} | Playback Time: {timestamp_str}s",
                 (20, 185),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.50,
+                0.48,
                 (200, 200, 200),
                 1
             )
@@ -445,7 +584,6 @@ class TrafficAnalyticsPipeline:
             if frame_idx % 30 == 0:
                 print(f"       Processed {frame_idx}/{target_frames} frames...", end="\r")
 
-        # Cleanup video stream
         if cap is not None:
             cap.release()
 
@@ -454,24 +592,155 @@ class TrafficAnalyticsPipeline:
             print(f"\n[DONE] Saved annotated video to: {annotated_video_path}")
 
         # -------------------------------------------------------------
-        # PASS 2: Vehicle Counting across the 8 Categories
+        # PASS 2: Track Healing (Consolidating Fractured IDs)
+        # -------------------------------------------------------------
+        frame_cache, remapped_ids = self._heal_broken_tracks(
+            frame_cache=frame_cache,
+            max_gap_frames=self.config.track_heal_max_gap_frames,
+            max_dist_pixels=self.config.track_heal_max_dist_pixels,
+        )
+
+        # -------------------------------------------------------------
+        # PASS 3: Trajectory Analysis, Physical Speeds, & Kinematics
+        # -------------------------------------------------------------
+        track_observations: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+        for f_i in sorted(frame_cache.keys()):
+            for det in frame_cache[f_i]:
+                track_observations[det["id"]].append(det)
+
+        master_track_info: Dict[int, Dict[str, Any]] = {}
+        validated_track_ids: Set[int] = set()
+
+        for t_id, obs_list in track_observations.items():
+            lifespan_frames = len(obs_list)
+            duration_s = obs_list[-1]["playback_seconds"] - obs_list[0]["playback_seconds"]
+
+            # Filter out single-frame flickers and transient noise
+            if lifespan_frames < self.config.min_track_lifespan_frames and duration_s < self.config.min_track_duration_seconds:
+                master_track_info[t_id] = {
+                    "is_valid": False,
+                    "canonical_class": map_raw_class_to_canonical(obs_list[0]["raw_label"]) or "cars",
+                    "motion_state": VehicleMotionState.INSUFFICIENT_DATA,
+                    "mean_speed_kmh": 0.0,
+                    "net_travel_m": 0.0,
+                }
+                continue
+
+            # Consensus class voting
+            class_history = [d["class_name"] for d in obs_list if d.get("class_name")]
+            final_class = Counter(class_history).most_common(1)[0][0] if class_history else "cars"
+
+            # Physical speed and kinematics
+            positions_xy = [(float(d["x_rel"]), float(d["y_rel"])) for d in obs_list]
+            timestamps = [float(d["playback_seconds"]) for d in obs_list]
+            ego_speeds = [float(d.get("ego_speed_mps", 0.0)) for d in obs_list]
+
+            kin_state, mean_spd_kmh, net_travel = classify_track_kinematics(
+                positions_xy=positions_xy,
+                timestamps=timestamps,
+                ego_speeds_mps=ego_speeds,
+                parked_max_travel_m=self.config.parked_max_travel_meters,
+                moving_min_travel_m=self.config.moving_min_travel_meters,
+                min_observations=min(3, len(obs_list)),
+            )
+
+            master_track_info[t_id] = {
+                "is_valid": True,
+                "canonical_class": final_class,
+                "motion_state": kin_state,
+                "mean_speed_kmh": mean_spd_kmh,
+                "net_travel_m": net_travel,
+            }
+            validated_track_ids.add(t_id)
+
+        # -------------------------------------------------------------
+        # PASS 4: Compile Standardized Vehicle Track CSV Rows
+        # -------------------------------------------------------------
+        standardized_rows: List[Dict[str, Any]] = []
+        active_counts_per_frame: List[int] = []
+        parked_counts_per_frame: List[int] = []
+
+        for f_i in sorted(frame_cache.keys()):
+            active_in_frame = 0
+            parked_in_frame = 0
+
+            for det in frame_cache[f_i]:
+                tid = det["id"]
+                t_info = master_track_info.get(tid, {})
+                is_val = t_info.get("is_valid", False)
+                assigned_class = t_info.get("canonical_class", det["class_name"])
+                m_state = t_info.get("motion_state", VehicleMotionState.INSUFFICIENT_DATA)
+                spd_kmh = t_info.get("mean_speed_kmh", 0.0)
+
+                if is_val:
+                    if m_state == VehicleMotionState.PARKED:
+                        parked_in_frame += 1
+                    else:
+                        active_in_frame += 1
+
+                box = det["box"]
+                row = {
+                    "timestamp": f"{det['playback_seconds']:.3f}",
+                    "frame_number": f_i,
+                    "runtime_folder": resolved_folder,
+                    "video_name": os.path.basename(source_label),
+                    "track_id": str(tid),
+                    "class_name": assigned_class,
+                    "confidence": det["conf"],
+                    "x1": round(float(box[0]), 2),
+                    "y1": round(float(box[1]), 2),
+                    "x2": round(float(box[2]), 2),
+                    "y2": round(float(box[3]), 2),
+                    "center_x": det["center_x"],
+                    "center_y": det["center_y"],
+                    "ground_distance_m": det["ground_dist_m"],
+                    "speed_kmh": spd_kmh,
+                    "motion_state": m_state.value if isinstance(m_state, VehicleMotionState) else str(m_state),
+                    "playback_seconds": det["playback_seconds"],
+                    "latitude": det["latitude"],
+                    "longitude": det["longitude"],
+                    "ego_speed_mps": det["ego_speed_mps"],
+                    "ego_yaw_deg": det["ego_yaw_deg"],
+                }
+                standardized_rows.append(row)
+
+            active_counts_per_frame.append(active_in_frame)
+            parked_counts_per_frame.append(parked_in_frame)
+
+        # -------------------------------------------------------------
+        # PASS 5: Vehicle Counting across the 8 Categories (Clean Counts)
         # -------------------------------------------------------------
         vehicle_counts: Dict[str, int] = {cat: 0 for cat in CANONICAL_VEHICLE_CATEGORIES}
+        parked_total = 0
+        queued_total = 0
+        moving_total = 0
 
-        for t_id, class_history in history_map.items():
-            if not class_history:
-                continue
-            final_class = Counter(class_history).most_common(1)[0][0]
-            if final_class in vehicle_counts:
-                vehicle_counts[final_class] += 1
+        for tid in validated_track_ids:
+            info = master_track_info[tid]
+            cat = info["canonical_class"]
+            if cat in vehicle_counts:
+                vehicle_counts[cat] += 1
+            if info["motion_state"] == VehicleMotionState.PARKED:
+                parked_total += 1
+            elif info["motion_state"] == VehicleMotionState.QUEUED:
+                queued_total += 1
+            elif info["motion_state"] in (VehicleMotionState.MOVING, VehicleMotionState.STOP_AND_GO):
+                moving_total += 1
 
         total_vehicles = sum(vehicle_counts.values())
         heavy_vehicle_pct = calculate_heavy_vehicle_percentage(vehicle_counts)
         trucks_count = vehicle_counts.get("trucks", 0)
         bus_count = vehicle_counts.get("bus", 0)
 
+        # Density metrics
+        total_active_instances = sum(active_counts_per_frame) if active_counts_per_frame else 0
+        avg_active_density = round(total_active_instances / max(1, frame_idx), 2)
+        peak_active_density = max(active_counts_per_frame) if active_counts_per_frame else 0
+
+        avg_parked_density = round(sum(parked_counts_per_frame) / max(1, frame_idx), 2) if parked_counts_per_frame else 0.0
+
         # -------------------------------------------------------------
-        # PASS 3: Congestion Summary Windows Generation with GPS & Vehicles
+        # PASS 6: Congestion Summary Windows Generation (with Physical Speeds)
         # -------------------------------------------------------------
         congestion_windows = self._generate_congestion_windows(
             standardized_rows=standardized_rows,
@@ -480,12 +749,6 @@ class TrafficAnalyticsPipeline:
             imu_matcher=imu_matcher
         )
 
-        # Vehicle Density Metrics (Vehicles/image, Vehicles per visible road)
-        total_detections_sum = sum(per_frame_counts) if per_frame_counts else 0
-        avg_vehicle_density = round(total_detections_sum / frame_idx, 2) if frame_idx > 0 else 0.0
-        peak_vehicle_density = max(per_frame_counts) if per_frame_counts else 0
-
-        # Dominant state calculation
         state_distribution = Counter([w["state"] for w in congestion_windows])
         dominant_state = state_distribution.most_common(1)[0][0] if state_distribution else CongestionState.FREE_FLOW.value
         avg_confidence = (
@@ -494,7 +757,7 @@ class TrafficAnalyticsPipeline:
         )
 
         # -------------------------------------------------------------
-        # PASS 4: State-Specific Categorization Folders & Event CSVs
+        # PASS 7: State-Specific Categorization Folders & Event CSVs
         # -------------------------------------------------------------
         categories_base_dir = os.path.join(output_dir, "congestion_categories")
         os.makedirs(categories_base_dir, exist_ok=True)
@@ -509,7 +772,6 @@ class TrafficAnalyticsPipeline:
             matching_windows = [w for w in congestion_windows if w["state"] == state_name]
             state_events_summary[state_name] = len(matching_windows)
 
-            # Write dedicated state event CSV
             state_csv_path = os.path.join(state_run_dir, f"{resolved_folder}_{state_name}_events.csv")
             state_event_rows = []
             for idx, w in enumerate(matching_windows, 1):
@@ -524,6 +786,9 @@ class TrafficAnalyticsPipeline:
                     "state": w["state"],
                     "confidence": w["confidence"],
                     "tracked_vehicle_count": w["tracked_vehicle_count"],
+                    "active_vehicle_count": w.get("active_vehicle_count", w["tracked_vehicle_count"]),
+                    "parked_vehicle_count": w.get("parked_vehicle_count", 0),
+                    "fleet_avg_speed_kmh": w.get("fleet_avg_speed_kmh", 0.0),
                     "vehicles": w.get("vehicles", ""),
                     "vehicle_counts_by_class": w.get("vehicle_counts_by_class", ""),
                     "stationary_vehicle_ratio": w["stationary_vehicle_ratio"],
@@ -531,7 +796,6 @@ class TrafficAnalyticsPipeline:
                 }
                 state_event_rows.append(row_data)
 
-                # Save snapshot frame for event
                 w_mid = (float(w["start_timestamp"]) + float(w["end_timestamp"])) / 2.0
                 best_snap = self._find_nearest_snapshot(frame_snapshots, w_mid)
                 if best_snap is not None:
@@ -553,11 +817,18 @@ class TrafficAnalyticsPipeline:
             "total_frames_processed": frame_idx,
             "processing_time_sec": processing_time,
             "total_vehicles_detected": total_vehicles,
+            "kinematic_breakdown": {
+                "active_moving_vehicles": moving_total,
+                "queued_vehicles": queued_total,
+                "curbside_parked_vehicles": parked_total,
+                "transient_flicker_tracks_filtered": len(track_observations) - len(validated_track_ids),
+            },
             "vehicle_density_metrics": {
-                "average_vehicles_per_image": avg_vehicle_density,
-                "peak_vehicles_per_image": peak_vehicle_density,
+                "average_active_vehicles_per_image": avg_active_density,
+                "peak_active_vehicles_per_image": peak_active_density,
+                "average_parked_vehicles_per_image": avg_parked_density,
                 "unit": "Vehicles/image",
-                "description": "Vehicles per visible road (average vehicle instances per image)"
+                "description": "Active road density (moving + queuing) vs. roadside parking density"
             },
             "vehicle_counts": vehicle_counts,
             "heavy_vehicle_metrics": {
@@ -565,7 +836,7 @@ class TrafficAnalyticsPipeline:
                 "bus_count": bus_count,
                 "heavy_vehicle_total": trucks_count + bus_count,
                 "heavy_vehicle_percentage": heavy_vehicle_pct,
-                "formula": "(Trucks + Buses) / Total Vehicles * 100"
+                "formula": "(Trucks + Buses) / Total Clean Vehicles * 100"
             },
             "congestion_summary": {
                 "overall_state": dominant_state,
@@ -593,9 +864,13 @@ class TrafficAnalyticsPipeline:
         metrics_report_csv = os.path.join(output_dir, "traffic_metrics_report.csv")
         report_rows = [
             ["Metric", "Value", "Unit", "Description"],
-            ["Total vehicle count", total_vehicles, "Count", "Number of unique vehicles detected and tracked"],
-            ["Vehicle density", avg_vehicle_density, "Vehicles/image", "Vehicles per visible road (average per image/frame)"],
-            ["Peak vehicle density", peak_vehicle_density, "Vehicles/image", "Maximum vehicles visible simultaneously in a single image"],
+            ["Total vehicle count", total_vehicles, "Count", "Validated unique vehicles (flicker noise purged)"],
+            ["Active Moving Vehicles", moving_total, "Count", "Vehicles translating >= 5m along the roadway"],
+            ["Queued Vehicles", queued_total, "Count", "Vehicles stopped in traffic congestion"],
+            ["Curbside Parked Vehicles", parked_total, "Count", "Vehicles parked at curb (net travel < 3m)"],
+            ["Vehicle density", avg_active_density, "Vehicles/image", "Active road density (average per image/frame)"],
+            ["Peak vehicle density", peak_active_density, "Vehicles/image", "Maximum active vehicles visible simultaneously"],
+            ["Parked vehicle density", avg_parked_density, "Vehicles/image", "Average parked vehicles per frame"],
             ["Vehicle Congestion State Category", dominant_state, "Category", "Idling / Stop-and-Go / Free Flow"],
             ["Congestion Confidence", avg_confidence, "Score", "Average confidence of congestion classifications"],
             ["Stop-and-Go Intervals", state_events_summary.get("STOP_AND_GO", 0), "Intervals", "Number of evaluated windows in Stop-and-Go state"],
@@ -613,30 +888,35 @@ class TrafficAnalyticsPipeline:
             ["Animal Drawn Vehicles", vehicle_counts.get("animal_drawn_vehicles", 0), "Count", "Animal-drawn carts"],
             ["Total Frames Processed", frame_idx, "Frames", "Total video images evaluated"],
             ["Video Duration", f"{frame_idx / fps:.2f}", "Seconds", "Total processed video duration"],
+            ["Speed Estimation Method", self.config.motion_method, "Method", "Flat-earth ground plane spherical unprojection + IMU ego cancellation"],
         ]
         self._safe_write_rows_csv(metrics_report_csv, report_rows)
 
-        print("\n" + "=" * 68)
+        print("\n" + "=" * 70)
         print("           TRAFFIC ANALYTICS PIPELINE RESULTS")
-        print("=" * 68)
-        print(f"1. Total vehicle count (Count)          : {total_vehicles} vehicles")
-        print(f"2. Vehicle density (Vehicles/image)     : {avg_vehicle_density:.2f} veh/image (Peak: {peak_vehicle_density})")
+        print("=" * 70)
+        print(f"1. Total vehicle count (Count)          : {total_vehicles} vehicles (Clean, Healed)")
+        print(f"   - Active Moving                      : {moving_total}")
+        print(f"   - Queued in Traffic                  : {queued_total}")
+        print(f"   - Curbside Parked                    : {parked_total}")
+        print(f"2. Vehicle density (Vehicles/image)     : {avg_active_density:.2f} active/img (Peak: {peak_active_density})")
+        print(f"   - Curbside Parking Density           : {avg_parked_density:.2f} parked/img")
         print(f"3. Vehicle Congestion State Category   : {dominant_state} (Conf: {avg_confidence:.2f})")
-        print("-" * 68)
+        print("-" * 70)
         print("Congestion State Event Intervals:")
         print(f"  - Stop-and-Go : {state_events_summary.get('STOP_AND_GO', 0)} intervals -> congestion_categories/STOP_AND_GO/{resolved_folder}/")
         print(f"  - Idling      : {state_events_summary.get('IDLING', 0)} intervals -> congestion_categories/IDLING/{resolved_folder}/")
         print(f"  - Free Flow   : {state_events_summary.get('FREE_FLOW', 0)} intervals -> congestion_categories/FREE_FLOW/{resolved_folder}/")
-        print("-" * 68)
+        print("-" * 70)
         print("Vehicle Count Breakdown by Category:")
         for cat in CANONICAL_VEHICLE_CATEGORIES:
             print(f"  - {cat.replace('_', ' ').title():<25}: {vehicle_counts[cat]}")
-        print("-" * 68)
+        print("-" * 70)
         print(f"Heavy Vehicles (Trucks + Bus)           : {trucks_count + bus_count}")
         print(f"Heavy Vehicle Percentage                : {heavy_vehicle_pct:.2f}%")
         print(f"Total Analysis Windows Evaluated        : {len(congestion_windows)}")
         print(f"Reports & Categories saved to           : {output_dir}")
-        print("=" * 68)
+        print("=" * 70)
 
         return summary
 
@@ -712,7 +992,7 @@ class TrafficAnalyticsPipeline:
         fps: float,
         imu_matcher: Optional[IMUGPSMatcher] = None
     ) -> List[Dict[str, Any]]:
-        """Slice video observations into temporal windows and evaluate congestion states."""
+        """Slice video observations into temporal windows and evaluate congestion states with physical kinematics."""
         if not standardized_rows:
             return []
 
@@ -750,6 +1030,9 @@ class TrafficAnalyticsPipeline:
                     "class_name": r["class_name"],
                     "timestamp": float(r["playback_seconds"]),
                     "center": [float(r["center_x"]), float(r["center_y"])],
+                    "speed_kmh": float(r.get("speed_kmh", 0.0)),
+                    "motion_state": r.get("motion_state"),
+                    "ego_speed_mps": float(r.get("ego_speed_mps", 0.0)),
                 }
                 for r in window_rows
                 if r["track_id"]
@@ -764,14 +1047,12 @@ class TrafficAnalyticsPipeline:
                 if tid not in track_class_pairs:
                     track_class_pairs[tid] = r["class_name"]
 
-            # Summarize vehicles and class counts
             vehicles_detail_list = [f"{cls_name}(#{tid})" for tid, cls_name in track_class_pairs.items()]
             vehicles_str = ", ".join(vehicles_detail_list) if vehicles_detail_list else "None"
 
             class_counts = Counter(track_class_pairs.values())
             class_counts_str = ", ".join(f"{k}: {v}" for k, v in class_counts.items()) if class_counts else "None"
 
-            # Query GPS coordinates for start, midpoint, and end of window
             w_mid = (w_start + w_end) / 2.0
             mid_lat, mid_lon, _, _ = imu_matcher.lookup(w_mid) if imu_matcher else ("", "", "", "")
             _, _, start_local, _ = imu_matcher.lookup(w_start) if imu_matcher else ("", "", "", "")
@@ -789,16 +1070,41 @@ class TrafficAnalyticsPipeline:
                 "latitude": lat_val,
                 "longitude": lon_val,
                 "tracked_vehicle_count": state_res["tracked_vehicle_count"],
+                "active_vehicle_count": state_res.get("active_vehicle_count", state_res["tracked_vehicle_count"]),
+                "parked_vehicle_count": state_res.get("parked_vehicle_count", 0),
+                "queued_vehicle_count": state_res.get("queued_vehicle_count", 0),
                 "vehicles": vehicles_str,
                 "vehicle_counts_by_class": class_counts_str,
                 "stationary_vehicle_ratio": state_res["stationary_vehicle_ratio"],
                 "moving_vehicle_ratio": state_res["moving_vehicle_ratio"],
+                "fleet_avg_speed_kmh": state_res.get("fleet_avg_speed_kmh", 0.0),
                 "state": state_res["state"],
                 "confidence": state_res["confidence"],
                 "motion_method": self.config.motion_method,
             })
 
         return congestion_windows
+
+    def run(
+        self,
+        video_input: str,
+        duration: Optional[Any] = "all",
+        output_dir: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Convenience runner matching Web UI and Master Runner interface."""
+        dur_sec = parse_duration_string(duration) if isinstance(duration, str) else duration
+        out_dir = output_dir or self._default_output_dir
+        return self.process_video(
+            video_path=video_input,
+            output_dir=out_dir,
+            duration_seconds=dur_sec,
+            save_annotated_video=kwargs.get("save_video", self._save_video),
+            target_fps=kwargs.get("target_fps", self._target_fps),
+        )
+
+
+TrafficPipeline = TrafficAnalyticsPipeline
 
 
 def discover_input_sessions_or_videos(search_path: str) -> List[str]:
@@ -845,14 +1151,18 @@ def main():
     parser.add_argument("--duration", default=None, help="Duration limit to process (e.g. '10m', '600s', '120', or 'all').")
     parser.add_argument("--model", default=DEFAULT_VEHICLE_MODEL_PATH, help="Path to YOLO best.pt model weights.")
     parser.add_argument("--runtime-folder", default=None, help="Optional runtime folder identifier.")
-    parser.add_argument("--save-video", action="store_true", help="Save annotated video with bounding boxes and HUD.")
+    parser.add_argument("--save-video", action="store_true", default=True, help="Save annotated video with bounding boxes and HUD.")
+    parser.add_argument("--no-video", action="store_false", dest="save_video", help="Disable saving annotated video.")
     parser.add_argument("--fps", type=float, default=None, help="Target FPS for processing multi-lens video (e.g. 10.0, or default native).")
+    parser.add_argument("--all", action="store_true", help="Process all discovered multi-lens sessions/videos in batch mode.")
+    parser.add_argument("--select", default=None, help="Selection string for discovered sessions (e.g. '1-3', '1,4', 'all').")
 
     args = parser.parse_args()
 
     video_path = args.video
     output_dir = args.output_dir
     duration_sec = parse_duration_string(args.duration)
+    targets_to_run: List[str] = []
 
     # Interactive input handling if run without --video
     if video_path is None and sys.stdin.isatty():
@@ -872,24 +1182,29 @@ def main():
             break
 
         if len(discovered) == 1:
-            video_path = discovered[0]
-            ConsoleUI.success(f"Discovered Target: {video_path}")
+            targets_to_run = [discovered[0]]
+            ConsoleUI.success(f"Discovered Target: {os.path.basename(discovered[0])}")
         else:
-            ConsoleUI.info(f"Discovered {len(discovered)} session(s)/video(s):")
-            for idx, v in enumerate(discovered[:15], 1):
-                tag = "[360 Multi-Lens]" if PipelinePanoStitcher.is_multi_lens_session(v) else "[Video File]"
-                print(f"  {idx}) {tag} {v}")
-            if len(discovered) > 15:
-                print(f"  ... and {len(discovered) - 15} more.")
-            choice = ConsoleUI.prompt(f"Select item to process (1-{min(len(discovered), 15)}) [default: 1]: ")
-            if not choice:
-                video_path = discovered[0]
+            ConsoleUI.info(f"Detected {len(discovered)} session(s)/video(s).")
+            print("\nExecution Options:")
+            print(f"  [1] Run ALL detected folders/sessions ({len(discovered)} total) [DEFAULT]")
+            print("  [2] Select specific folder(s) to run")
+
+            exec_choice = ConsoleUI.prompt("Choose an option [1 or 2, default: 1]: ").strip().lower()
+            if exec_choice in ("", "1", "all", "a"):
+                targets_to_run = discovered
+                ConsoleUI.success(f"Selected: Running ALL {len(discovered)} detected sessions.")
             else:
-                try:
-                    c_idx = int(choice) - 1
-                    video_path = discovered[c_idx] if 0 <= c_idx < len(discovered) else discovered[0]
-                except ValueError:
-                    video_path = discovered[0]
+                print("\nDetected Folders:")
+                for idx, v in enumerate(discovered, 1):
+                    tag = "[360 Multi-Lens]" if PipelinePanoStitcher.is_multi_lens_session(v) else "[Video File]"
+                    name = os.path.basename(os.path.normpath(v))
+                    print(f"  {idx}) {name:<35} {tag}")
+
+                sel_prompt = f"Enter folder number(s) to process (e.g. '1', '1,3', '1-3', or 'all') [default: 1]: "
+                selection = ConsoleUI.prompt(sel_prompt).strip()
+                targets_to_run = parse_selection_indices(selection, discovered)
+                ConsoleUI.success(f"Selected {len(targets_to_run)} folder(s) to process.")
 
         default_out = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "output"))
         out_input = ConsoleUI.prompt(f"Enter Output Directory [default: {default_out}]: ")
@@ -907,21 +1222,95 @@ def main():
     else:
         # CLI flag provided: check for multi-lens sessions or discover
         discovered = discover_input_sessions_or_videos(video_path)
-        if discovered:
-            video_path = discovered[0]
+        if not discovered:
+            ConsoleUI.error(f"No valid video files or 360 sessions found in: {video_path}")
+            sys.exit(1)
+
+        if args.select:
+            targets_to_run = parse_selection_indices(args.select, discovered)
+        elif args.all:
+            targets_to_run = discovered
+        else:
+            targets_to_run = [discovered[0]]
+
         if not output_dir:
             output_dir = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "output"))
 
     pipeline = TrafficAnalyticsPipeline(model_path=args.model)
-    pipeline.process_video(
-        video_path=video_path,
-        output_dir=output_dir,
-        runtime_folder=args.runtime_folder,
-        duration_seconds=duration_sec,
-        save_annotated_video=args.save_video,
-        target_fps=args.fps,
-    )
+
+    if len(targets_to_run) == 1:
+        pipeline.process_video(
+            video_path=targets_to_run[0],
+            output_dir=output_dir,
+            runtime_folder=args.runtime_folder,
+            duration_seconds=duration_sec,
+            save_annotated_video=args.save_video,
+            target_fps=args.fps,
+        )
+    else:
+        print(f"\n[INFO] Starting Batch Processing for {len(targets_to_run)} sessions...")
+        batch_summaries: List[Dict[str, Any]] = []
+
+        for idx, target in enumerate(targets_to_run, 1):
+            folder_name = os.path.basename(os.path.normpath(target))
+            target_output_dir = os.path.join(output_dir, folder_name)
+            os.makedirs(target_output_dir, exist_ok=True)
+            print(f"\n{'=' * 75}")
+            print(f" BATCH PROGRESS: [{idx}/{len(targets_to_run)}] PROCESSING '{folder_name}'")
+            print(f"{'=' * 75}")
+
+            try:
+                res = pipeline.process_video(
+                    video_path=target,
+                    output_dir=target_output_dir,
+                    runtime_folder=folder_name,
+                    duration_seconds=duration_sec,
+                    save_annotated_video=args.save_video,
+                    target_fps=args.fps,
+                )
+                res["folder_name"] = folder_name
+                batch_summaries.append(res)
+            except Exception as e:
+                print(f"[ERROR] Failed processing '{folder_name}': {e}")
+
+        if batch_summaries:
+            batch_csv_path = os.path.join(output_dir, "batch_traffic_summary.csv")
+            batch_headers = [
+                "session_name",
+                "total_vehicles",
+                "active_vehicle_count",
+                "parked_vehicle_count",
+                "queued_vehicle_count",
+                "avg_active_density",
+                "peak_active_density",
+                "heavy_vehicle_percentage",
+                "overall_congestion_state",
+                "processing_time_sec",
+                "frames_processed",
+            ]
+            batch_rows = []
+            for s in batch_summaries:
+                dens = s.get("vehicle_density_metrics", {})
+                kin = s.get("kinematic_breakdown", {})
+                hv = s.get("heavy_vehicle_metrics", {})
+                cong = s.get("congestion_summary", {})
+                batch_rows.append({
+                    "session_name": s.get("folder_name", ""),
+                    "total_vehicles": s.get("total_vehicles_detected", 0),
+                    "active_vehicle_count": kin.get("active_moving_vehicles", 0),
+                    "parked_vehicle_count": kin.get("curbside_parked_vehicles", 0),
+                    "queued_vehicle_count": kin.get("queued_vehicles", 0),
+                    "avg_active_density": f"{dens.get('average_active_vehicles_per_image', 0.0):.2f}",
+                    "peak_active_density": dens.get("peak_active_vehicles_per_image", 0),
+                    "heavy_vehicle_percentage": f"{hv.get('heavy_vehicle_percentage', 0.0):.2f}%",
+                    "overall_congestion_state": cong.get("overall_state", "FREE_FLOW"),
+                    "processing_time_sec": s.get("processing_time_sec", 0.0),
+                    "frames_processed": s.get("total_frames_processed", 0),
+                })
+            pipeline._safe_write_dict_csv(batch_csv_path, batch_headers, batch_rows)
+            print(f"\n[SUCCESS] Batch processing finished! Aggregated summary saved to: {batch_csv_path}")
 
 
 if __name__ == "__main__":
     main()
+

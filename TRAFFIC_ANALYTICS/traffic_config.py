@@ -22,11 +22,14 @@ class VehicleMotionState(str, Enum):
     STATIONARY = "STATIONARY"
     MOVING = "MOVING"
     STOP_AND_GO = "STOP_AND_GO"
+    PARKED = "PARKED"
+    QUEUED = "QUEUED"
     INSUFFICIENT_DATA = "INSUFFICIENT_DATA"
 
 
-# Motion method identifier required for prototype phase
+# Motion method identifiers
 MOTION_METHOD_PROTOTYPE = "IMAGE_SPACE_PROTOTYPE"
+MOTION_METHOD_PHYSICAL = "EGO_COMPENSATED_GROUND_PROJECTION"
 
 # 8 Canonical vehicle categories requested for traffic analytics
 CANONICAL_VEHICLE_CATEGORIES: List[str] = [
@@ -155,9 +158,14 @@ STANDARDIZED_TRACK_COLUMNS: List[str] = [
     "y2",
     "center_x",
     "center_y",
+    "ground_distance_m",
+    "speed_kmh",
+    "motion_state",
     "playback_seconds",
     "latitude",
     "longitude",
+    "ego_speed_mps",
+    "ego_yaw_deg",
 ]
 
 # Required columns for Congestion Summary CSV (one row per analysis window)
@@ -170,10 +178,14 @@ CONGESTION_SUMMARY_COLUMNS: List[str] = [
     "latitude",
     "longitude",
     "tracked_vehicle_count",
+    "active_vehicle_count",
+    "parked_vehicle_count",
+    "queued_vehicle_count",
     "vehicles",
     "vehicle_counts_by_class",
     "stationary_vehicle_ratio",
     "moving_vehicle_ratio",
+    "fleet_avg_speed_kmh",
     "state",
     "confidence",
     "motion_method",
@@ -191,6 +203,9 @@ STATE_EVENT_COLUMNS: List[str] = [
     "state",
     "confidence",
     "tracked_vehicle_count",
+    "active_vehicle_count",
+    "parked_vehicle_count",
+    "fleet_avg_speed_kmh",
     "vehicles",
     "vehicle_counts_by_class",
     "stationary_vehicle_ratio",
@@ -201,12 +216,7 @@ STATE_EVENT_COLUMNS: List[str] = [
 @dataclass
 class TrafficConfig:
     """
-    Comprehensive configuration for data adaptation and congestion analysis.
-
-    IMPORTANT SAFETY NOTICE:
-    Motion metrics are computed in image-space (pixels/second).
-    Because the camera is mounted on a moving vehicle, this does NOT represent
-    physical vehicle speed. Motion method is strictly marked as IMAGE_SPACE_PROTOTYPE.
+    Comprehensive configuration for data adaptation, physical kinematics, and congestion analysis.
     """
 
     # --- Model Settings ---
@@ -215,65 +225,64 @@ class TrafficConfig:
     iou_threshold: float = 0.45
     inference_size: int = 640
 
+    # --- Physical Camera & Geometry Settings ---
+    # Camera mounting height in meters above flat roadway plane
+    camera_height_meters: float = 2.0
+    # Road horizon sky limit ratio (fraction of image height)
+    sky_y_ratio: float = 0.08
+    # Dynamic horizon confidence gating
+    conf_far: float = 0.20
+    conf_close: float = 0.50
+    # Swallowed box rejection (Intersection over Area ratio)
+    swallowed_box_ioa_threshold: float = 0.80
+    # Cylindrical wrap-around seam margin ratio
+    seam_wrap_margin_ratio: float = 0.05
+
     # --- Temporal Analysis Window ---
-    # Duration in seconds of the sliding analysis window (recommended 5.0 to 10.0 seconds).
     temporal_window_seconds: float = 7.0
-
-    # Step size (in seconds) between successive analysis windows.
     window_stride_seconds: float = 5.0
-
-    # Safety buffer age after which old observations are pruned from memory.
     max_history_seconds: float = 15.0
 
-    # --- Track Lifespan Constraints ---
-    # Minimum lifespan (in seconds) a vehicle must be tracked inside the window to qualify.
+    # --- Track Lifespan & Healing Constraints ---
     min_track_duration_seconds: float = 1.0
-
-    # Minimum observation detections required before calculating velocity.
     min_observations_per_track: int = 3
+    # Minimum lifespan in frames for track validation in count/density
+    min_track_lifespan_frames: int = 10
+    # Track healing parameters (temporal Re-ID)
+    track_heal_max_gap_frames: int = 45
+    track_heal_max_dist_pixels: float = 150.0
 
-    # --- Vehicle-Level Motion Thresholds ---
-    # Apparent image-space velocity threshold (px/sec) below which a vehicle is considered stationary.
+    # --- Vehicle-Level Kinematic & Motion Thresholds ---
+    # Apparent image-space velocity threshold (px/sec) for image-space fallback
     stationary_speed_threshold_px_per_sec: float = 12.0
+    # Physical speed thresholds in km/h
+    physical_stationary_speed_kmh: float = 5.0
+    free_flow_min_speed_kmh: float = 30.0
+    idling_max_speed_kmh: float = 5.0
+    # Maximum cumulative world travel in meters to classify as parked
+    parked_max_travel_meters: float = 3.0
+    moving_min_travel_meters: float = 5.0
 
-    # Minimum transitions between stationary and moving segments to flag stop-and-go behavior.
+    # Speed fluctuation ratio for stop-and-go
     stop_and_go_min_transitions: int = 1
-
-    # Speed variation coefficient (std_dev / mean) indicating speed fluctuation.
-    stop_and_go_speed_variance_ratio: float = 0.45
+    stop_and_go_speed_variance_ratio: float = 0.40
 
     # --- Fleet-Level Decision Thresholds ---
-    # Fraction of tracked vehicles that must be stationary to trigger IDLING.
     idling_stationary_ratio_threshold: float = 0.65
-
-    # Fraction of tracked vehicles that must maintain continuous movement to trigger FREE_FLOW.
     free_flow_moving_ratio_threshold: float = 0.65
-
-    # Fraction of tracked vehicles exhibiting alternating motion to trigger STOP_AND_GO.
     stop_and_go_ratio_threshold: float = 0.30
-
-    # Minimum number of active valid vehicles required for reliable state evaluation.
     min_vehicles_for_analysis: int = 1
 
     # --- Filtering and Default Settings ---
-    # Target vehicle classes (case-insensitive). If None, all detected classes are processed.
     target_classes: Optional[Set[str]] = field(
         default_factory=lambda: {
             "car", "truck", "bus", "motorcycle", "motorbike", "van", "auto", "vehicle", "auto-rickshaw",
             "bicycle", "cycle", "tractor", "cart"
         }
     )
-
-    # Fallback state when 0 tracked vehicles are available.
     default_state_when_empty: CongestionState = CongestionState.FREE_FLOW
-
-    # Motion calculation method tag.
-    motion_method: str = MOTION_METHOD_PROTOTYPE
-
-    # Maximum time difference in seconds to associate GPS coordinates with a frame.
+    motion_method: str = MOTION_METHOD_PHYSICAL
     gps_max_time_diff_seconds: float = 30.0
-
-    # Fallback FPS if video metadata does not supply frame rate.
     default_fps: float = 30.0
 
 
