@@ -2998,18 +2998,47 @@ class ClipVideoUndistorter:
 
 
 class ClipVehicleDetector:
-    def __init__(self, model_path):
+    def __init__(self, model_path, uvh_model_path=None):
         self.model = YOLO(model_path)
         self.colors = {
             'auto': (0, 165, 255), 
             'bus': (255, 0, 0), 
             'car': (0, 255, 0), 
             'motorbike': (255, 255, 0), 
-            'truck': (0, 0, 255)
+            'truck': (0, 0, 255),
+            'bicycle': (255, 0, 255),
+            'mini_bus': (50, 120, 255)
         }
         self.excluded_classes = ['tractor', 'rickshaw', 'e-rickshaw', 'cart', 'person', 'cycle']
         self.CONF_FAR = 0.10
         self.CONF_CLOSE = 0.18 # Match relaxed distortion threshold from image class
+
+        # Load UVH model for bicycle and mini bus
+        self.uvh_model = None
+        self.uvh_target_classes = {}
+        if uvh_model_path is None:
+            script_dir = os.path.dirname(os.path.abspath(__file__))
+            proj_root = os.path.dirname(script_dir)
+            cand_paths = [
+                os.path.join(proj_root, "models", "UVH-26", "weights", "YOLOv11-S", "UVH-26-MV-YOLOv11-S.pt"),
+                r"D:\MUMMAS\360ImageAnalysis_Vishwak\models\UVH-26\weights\YOLOv11-S\UVH-26-MV-YOLOv11-S.pt"
+            ]
+            for p in cand_paths:
+                if os.path.exists(p):
+                    uvh_model_path = p
+                    break
+        if uvh_model_path and os.path.exists(uvh_model_path):
+            try:
+                self.uvh_model = YOLO(uvh_model_path)
+                for idx, name in self.uvh_model.names.items():
+                    norm_name = str(name).lower().replace('-', '_').replace(' ', '_')
+                    if norm_name in ['bicycle', 'cycle']:
+                        self.uvh_target_classes[idx] = 'bicycle'
+                    elif norm_name in ['mini_bus', 'minibus']:
+                        self.uvh_target_classes[idx] = 'mini_bus'
+            except Exception as e:
+                print(f"[WARNING] Failed to load UVH model in ClipVehicleDetector: {e}")
+                self.uvh_model = None
 
     def setup_resolution(self, w, h):
         ref_w = 1920 # Changed from 3328
@@ -3078,7 +3107,7 @@ class ClipVehicleDetector:
                 local_tracker = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Vehicle_detection_360", "FINAL_custom_track.yaml")
                 tracker_file = local_tracker if os.path.exists(local_tracker) else "bytetrack.yaml"
                 
-            # Run tracker at a strong scale to capture small details
+            # Primary model tracking
             results = self.model.track(
                 frame, 
                 persist=True, 
@@ -3126,6 +3155,51 @@ class ClipVehicleDetector:
                         'lbl': raw_label
                     })
 
+            # UVH model tracking for bicycle and mini-bus
+            if self.uvh_model is not None and self.uvh_target_classes:
+                try:
+                    uvh_res = self.uvh_model.track(
+                        source=frame,
+                        persist=True,
+                        verbose=False,
+                        conf=0.25,
+                        iou=0.45,
+                        imgsz=1920,
+                        classes=list(self.uvh_target_classes.keys()),
+                        tracker=tracker_file
+                    )[0]
+
+                    if uvh_res.boxes.id is not None:
+                        u_boxes = uvh_res.boxes.xyxy.cpu().numpy().astype(int)
+                        u_ids = uvh_res.boxes.id.int().cpu().tolist()
+                        u_clss = uvh_res.boxes.cls.int().cpu().tolist()
+                        u_confs = uvh_res.boxes.conf.cpu().tolist()
+
+                        for box, t_id, cls_idx, conf in zip(u_boxes, u_ids, u_clss, u_confs):
+                            if box[3] < self.SKY_Y_LIMIT:
+                                continue
+                            check_y = int(box[3] - ((box[3] - box[1]) * 0.1))
+                            bottom_center = (int((box[0] + box[2]) / 2), check_y)
+                            if cv2.pointPolygonTest(self.EGO_POLYGON, bottom_center, False) >= 0:
+                                continue
+
+                            target_label = self.uvh_target_classes.get(cls_idx)
+                            if not target_label:
+                                continue
+
+                            req_conf = 0.20 if (target_label == 'mini_bus' and box[3] > self.VIP_Y_LIMIT) else 0.25
+                            if conf < req_conf:
+                                continue
+
+                            temp_dets.append({
+                                'box': box,
+                                'id': 100000 + int(t_id),
+                                'conf': round(conf, 3),
+                                'lbl': target_label
+                            })
+                except Exception:
+                    pass
+
             valid_dets = []
             for i in range(len(temp_dets)):
                 is_swallowed = False
@@ -3136,7 +3210,7 @@ class ClipVehicleDetector:
                         continue
                     det2 = temp_dets[j]
                     
-                    if det2['lbl'] in ['bus', 'truck'] and det1['lbl'] not in ['bus', 'truck']:
+                    if det2['lbl'] in ['bus', 'truck', 'mini_bus'] and det1['lbl'] not in ['bus', 'truck', 'mini_bus']:
                         x_left = max(det1['box'][0], det2['box'][0])
                         y_top = max(det1['box'][1], det2['box'][1])
                         x_right = min(det1['box'][2], det2['box'][2])
@@ -3182,7 +3256,7 @@ class ClipVehicleDetector:
         # PASS 2: Render
         cap = cv2.VideoCapture(video_path)
         out = cv2.VideoWriter(output_path, cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h)) if save_media else None
-        live_counts = {name: 0 for name in ['car', 'auto', 'bus', 'truck', 'motorbike']}
+        live_counts = {name: 0 for name in ['car', 'auto', 'bus', 'truck', 'motorbike', 'bicycle', 'mini_bus']}
         counted_ids = set()
         
         full_metadata = {
@@ -3209,7 +3283,8 @@ class ClipVehicleDetector:
                     avg_c = master_id_map[det['id']]['avg_conf']
                     
                     if t_id not in counted_ids: 
-                        live_counts[label] += 1
+                        if label in live_counts:
+                            live_counts[label] += 1
                         counted_ids.add(t_id)
                         
                     frame_log["objects"].append({
@@ -3225,10 +3300,11 @@ class ClipVehicleDetector:
             
             if save_media:
                 cv2.polylines(frame, [self.EGO_POLYGON], isClosed=True, color=(0, 0, 255), thickness=2)
-                cv2.rectangle(frame, (10, 10), (250, 230), (0,0,0), -1) 
+                cv2.rectangle(frame, (10, 10), (270, 290), (0,0,0), -1) 
                 
                 for i, (v_type, count) in enumerate(live_counts.items()): 
-                    cv2.putText(frame, f"{v_type.upper()}: {count}", (20, 80 + (i * 30)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+                    display_lbl = "MINI BUS" if v_type == 'mini_bus' else v_type.upper()
+                    cv2.putText(frame, f"{display_lbl}: {count}", (20, 75 + (i * 30)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
                 
                 out.write(frame)
 
@@ -3587,12 +3663,13 @@ class ClipPedestrianDetector:
 # ==========================================
 
 class PanoramicImageDetector:
-    def __init__(self, model_path):
+    def __init__(self, model_path, uvh_model_path=None):
         print(f"[INFO] Loading Model: {model_path}...")
         self.model = YOLO(model_path)
         self.colors = {
             'auto': (0, 165, 255), 'bus': (255, 0, 0), 'car': (0, 255, 0),
-            'motorbike': (255, 255, 0), 'truck': (0, 0, 255)
+            'motorbike': (255, 255, 0), 'truck': (0, 0, 255),
+            'bicycle': (255, 0, 255), 'mini_bus': (50, 120, 255)
         }
         self.excluded_classes = ['tractor', 'rickshaw', 'e-rickshaw', 'cart', 'person', 'cycle']
         
@@ -3608,7 +3685,37 @@ class PanoramicImageDetector:
         ], np.int32)       
         
         self.CONF_FAR = 0.10        
-        self.CONF_CLOSE = 0.18    
+        self.CONF_CLOSE = 0.18
+
+        # --- UVH MODEL INITIALIZATION ---
+        self.uvh_model = None
+        self.uvh_target_classes = {}
+        if uvh_model_path is None:
+            script_dir = os.path.dirname(os.path.abspath(__file__))
+            proj_root = os.path.dirname(script_dir)
+            cand_paths = [
+                os.path.join(proj_root, "models", "UVH-26", "weights", "YOLOv11-S", "UVH-26-MV-YOLOv11-S.pt"),
+                r"D:\MUMMAS\360ImageAnalysis_Vishwak\models\UVH-26\weights\YOLOv11-S\UVH-26-MV-YOLOv11-S.pt"
+            ]
+            for p in cand_paths:
+                if os.path.exists(p):
+                    uvh_model_path = p
+                    break
+
+        if uvh_model_path and os.path.exists(uvh_model_path):
+            try:
+                print(f"[INFO] Loading UVH Model for Bicycle & Mini-bus: {uvh_model_path}...")
+                self.uvh_model = YOLO(uvh_model_path)
+                for idx, name in self.uvh_model.names.items():
+                    norm_name = str(name).lower().replace('-', '_').replace(' ', '_')
+                    if norm_name in ['bicycle', 'cycle']:
+                        self.uvh_target_classes[idx] = 'bicycle'
+                    elif norm_name in ['mini_bus', 'minibus']:
+                        self.uvh_target_classes[idx] = 'mini_bus'
+                print(f"[INFO] UVH Target Classes resolved: {self.uvh_target_classes}")
+            except Exception as e:
+                print(f"[WARNING] Failed to load UVH model: {e}")
+                self.uvh_model = None
 
     def get_dynamic_threshold(self, bbox_bottom_y, label):
         # 1. Calculate class-specific or distance-based thresholds
@@ -3661,7 +3768,7 @@ class PanoramicImageDetector:
         inference_scales = [2560, 3360]
         
         for size in inference_scales:
-            results = self.model.predict(frame, 
+            results = self.model.predict(source=frame, 
                                          verbose=False, 
                                          conf=0.27,  
                                          iou=0.75, 
@@ -3689,7 +3796,43 @@ class PanoramicImageDetector:
                     all_confs.append(conf)
                     all_clss.append(raw_label)
 
-        live_counts = {name: 0 for name in ['car', 'auto', 'bus', 'truck', 'motorbike']}
+        # UVH model inference for bicycle and mini bus
+        if self.uvh_model is not None and self.uvh_target_classes:
+            target_indices = list(self.uvh_target_classes.keys())
+            uvh_scales = [2560]
+            for size in uvh_scales:
+                uvh_results = self.uvh_model.predict(
+                    source=frame,
+                    verbose=False,
+                    conf=0.25,
+                    iou=0.75,
+                    imgsz=size,
+                    classes=target_indices
+                )[0]
+                
+                if uvh_results.boxes is not None:
+                    u_boxes = uvh_results.boxes.xyxy.cpu().numpy().astype(int)
+                    u_clss = uvh_results.boxes.cls.int().cpu().tolist()
+                    u_confs = uvh_results.boxes.conf.cpu().tolist()
+                    
+                    for box, cls_idx, conf in zip(u_boxes, u_clss, u_confs):
+                        if box[3] < self.SKY_Y_LIMIT: continue
+                        
+                        bottom_center = (int((box[0] + box[2]) / 2), int(box[3]))
+                        if cv2.pointPolygonTest(self.EGO_POLYGON, bottom_center, False) >= 0:
+                            continue
+                            
+                        target_label = self.uvh_target_classes.get(cls_idx)
+                        if not target_label: continue
+                        
+                        req_conf = 0.20 if (target_label == 'mini_bus' and box[3] > 595) else 0.25
+                        if conf < req_conf: continue
+                        
+                        all_boxes.append(box.tolist())
+                        all_confs.append(conf)
+                        all_clss.append(target_label)
+
+        live_counts = {name: 0 for name in ['car', 'auto', 'bus', 'truck', 'motorbike', 'bicycle', 'mini_bus']}
         
         # --- PRE-NMS: MODIFIED SWALLOWED BOX TRAP ---
         valid_indices = []
@@ -3703,7 +3846,7 @@ class PanoramicImageDetector:
                 box2 = all_boxes[j]
                 label2 = all_clss[j]
                 
-                if label2 in ['bus', 'truck'] and label1 not in ['bus', 'truck']:
+                if label2 in ['bus', 'truck', 'mini_bus'] and label1 not in ['bus', 'truck', 'mini_bus']:
                     x_left = max(box1[0], box2[0])
                     y_top = max(box1[1], box2[1])
                     x_right = min(box1[2], box2[2])
@@ -3726,6 +3869,32 @@ class PanoramicImageDetector:
         filtered_boxes = [all_boxes[i] for i in valid_indices]
         filtered_confs = [all_confs[i] for i in valid_indices]
         filtered_clss = [all_clss[i] for i in valid_indices]
+
+        # --- CROSS-MODEL DEDUPLICATION ---
+        # If UVH detected mini_bus overlapping with generic bus/car, prefer mini_bus
+        # If UVH detected bicycle overlapping with motorbike, prefer bicycle
+        suppressed_by_uvh = set()
+        for i, (b1, l1, c1) in enumerate(zip(filtered_boxes, filtered_clss, filtered_confs)):
+            if l1 in ['mini_bus', 'bicycle']:
+                for j, (b2, l2, c2) in enumerate(zip(filtered_boxes, filtered_clss, filtered_confs)):
+                    if i == j or j in suppressed_by_uvh: continue
+                    if (l1 == 'mini_bus' and l2 in ['bus', 'car']) or (l1 == 'bicycle' and l2 == 'motorbike'):
+                        x_left = max(b1[0], b2[0])
+                        y_top = max(b1[1], b2[1])
+                        x_right = min(b1[2], b2[2])
+                        y_bottom = min(b1[3], b2[3])
+                        if x_right > x_left and y_bottom > y_top:
+                            inter = (x_right - x_left) * (y_bottom - y_top)
+                            area2 = (b2[2] - b2[0]) * (b2[3] - b2[1])
+                            area1 = (b1[2] - b1[0]) * (b1[3] - b1[1])
+                            iou = inter / (area1 + area2 - inter)
+                            if iou > 0.50:
+                                suppressed_by_uvh.add(j)
+
+        if suppressed_by_uvh:
+            filtered_boxes = [b for idx, b in enumerate(filtered_boxes) if idx not in suppressed_by_uvh]
+            filtered_confs = [c for idx, c in enumerate(filtered_confs) if idx not in suppressed_by_uvh]
+            filtered_clss = [l for idx, l in enumerate(filtered_clss) if idx not in suppressed_by_uvh]
 
         # --- FIXED: CLASS-AWARE NMS ---
         indices_to_keep = []
@@ -3774,11 +3943,12 @@ class PanoramicImageDetector:
             cv2.polylines(frame, [self.EGO_POLYGON], isClosed=True, color=(0, 0, 255), thickness=2)
 
             # --- DRAW COUNTER OVERLAY ---
-            cv2.rectangle(frame, (10, 10), (250, 230), (0,0,0), -1) 
+            cv2.rectangle(frame, (10, 10), (270, 290), (0,0,0), -1) 
             cv2.putText(frame, "VEHICLE COUNT", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
             for i, (v_type, count) in enumerate(live_counts.items()):
-                text = f"{v_type.upper()}: {count}"
-                cv2.putText(frame, text, (20, 80 + (i * 30)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+                display_label = "MINI BUS" if v_type == 'mini_bus' else v_type.upper()
+                text = f"{display_label}: {count}"
+                cv2.putText(frame, text, (20, 75 + (i * 30)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
 
             cv2.imwrite(output_path, frame)
     
@@ -4162,7 +4332,7 @@ def run_stitching(output_dir, intr_dir, extracted_frames, meta_info, cached_stit
 # 6. PIPELINE EXECUTION LOOPS
 # ==========================================
 
-def frames_pipeline(mapped_data, registry, OMNI_JSON, ROOT_OUTPUT, YOLO_VEHICLE_MODEL, YOLO_PEDESTRIAN_MODEL, target_dt, override_meta=None, action_choice=None, batch_mode=False, save_media=True, stitcher_cache=None, date_key=None, veh_detector=None, ped_detector=None, class_name=None):
+def frames_pipeline(mapped_data, registry, OMNI_JSON, ROOT_OUTPUT, YOLO_VEHICLE_MODEL, YOLO_PEDESTRIAN_MODEL, target_dt, override_meta=None, action_choice=None, batch_mode=False, save_media=True, stitcher_cache=None, date_key=None, veh_detector=None, ped_detector=None, class_name=None, YOLO_UVH_MODEL=None):
     folder, frame_no, meta = get_target_frame(mapped_data, registry, ROOT_OUTPUT, target_dt, override_meta=override_meta, is_clip=False)
     if not folder: 
         return None, None # Signal failure back to batch processor
@@ -4383,7 +4553,7 @@ def frames_pipeline(mapped_data, registry, OMNI_JSON, ROOT_OUTPUT, YOLO_VEHICLE_
         if do_veh:
             if final_pano is not None or (pano_path and os.path.exists(pano_path)):
                 if not batch_mode: UI.info("Step 3: Running YOLO Vehicle Detection...")
-                detector = veh_detector if veh_detector else PanoramicImageDetector(YOLO_VEHICLE_MODEL)
+                detector = veh_detector if veh_detector else PanoramicImageDetector(YOLO_VEHICLE_MODEL, uvh_model_path=YOLO_UVH_MODEL)
                 veh_counts = detector.process_single_image(pano_path, veh_img, meta, frame_arr=final_pano, save_media=save_media)
                 if not batch_mode and veh_counts: UI.success("Vehicle Detection Complete.")
             else:
@@ -4436,7 +4606,7 @@ def frames_pipeline(mapped_data, registry, OMNI_JSON, ROOT_OUTPUT, YOLO_VEHICLE_
     return veh_counts, ped_count
 
 
-def clips_pipeline(mapped_data, registry, OMNI_JSON, ROOT_OUTPUT, YOLO_VEHICLE_MODEL, YOLO_PEDESTRIAN_MODEL, target_dt, override_meta=None, action_choice=None, batch_mode=False, save_media=True, batch_dur=None, class_name=None):
+def clips_pipeline(mapped_data, registry, OMNI_JSON, ROOT_OUTPUT, YOLO_VEHICLE_MODEL, YOLO_PEDESTRIAN_MODEL, target_dt, override_meta=None, action_choice=None, batch_mode=False, save_media=True, batch_dur=None, class_name=None, YOLO_UVH_MODEL=None):
     folder, frame_no, meta = get_target_frame(mapped_data, registry, ROOT_OUTPUT, target_dt, override_meta=override_meta, is_clip=True, batch_dur=batch_dur)
     
     if not folder: 
@@ -4611,7 +4781,7 @@ def clips_pipeline(mapped_data, registry, OMNI_JSON, ROOT_OUTPUT, YOLO_VEHICLE_M
     if choice in ['3', '4']:
         if do_veh:
             if not batch_mode: UI.info("Step 3: Running YOLO Tracking (Vehicles)...")
-            veh_counts = ClipVehicleDetector(YOLO_VEHICLE_MODEL).process_video(stitched_vid, veh_vid, veh_json, meta)
+            veh_counts = ClipVehicleDetector(YOLO_VEHICLE_MODEL, uvh_model_path=YOLO_UVH_MODEL).process_video(stitched_vid, veh_vid, veh_json, meta)
             if not batch_mode: UI.success("Vehicle Detection Complete.")
         else:
             if os.path.exists(veh_json):
@@ -4798,7 +4968,7 @@ def _process_single_csv_row(args):
         row_dict['failure_reason'] = 'Stitching failed'
         img_queue.put((idx, row_dict, None))
 
-def batch_process_csv(csv_path, ROOT_OUTPUT, HARD_DRIVE_ROOT, YOLO_VEHICLE, YOLO_PED, OMNI_JSON):
+def batch_process_csv(csv_path, ROOT_OUTPUT, HARD_DRIVE_ROOT, YOLO_VEHICLE, YOLO_PED, OMNI_JSON, YOLO_UVH=None):
     global parse_target_timestamp 
     if 'pd' not in globals():
         UI.error("Pandas library is required for Batch Processing. Please pip install pandas.")
@@ -4812,7 +4982,7 @@ def batch_process_csv(csv_path, ROOT_OUTPUT, HARD_DRIVE_ROOT, YOLO_VEHICLE, YOLO
         return
         
     has_dur = 'duration' in [str(c).lower() for c in df.columns]
-    ts_col = next((c for c in df.columns if str(c).strip().lower() in ['timestamp', 'target_time', 'datetime', 'date_time', 'time', 'ist_time', 'utc_time', 'unix_time']), None)
+    ts_col = next((c for c in df.columns if str(c).strip().lower() in ['timestamp', 'timestamp_local', 'local_timestamp', 'target_time', 'datetime', 'date_time', 'time', 'ist_time', 'utc_time', 'unix_time'] or 'timestamp' in str(c).strip().lower()), None)
 
     lat_col = next((c for c in df.columns if str(c).strip().lower() in ['latitude', 'lat', 'y', 'gnss_latitude', 'filter_lla_lat']), None)
     lon_col = next((c for c in df.columns if str(c).strip().lower() in ['longitude', 'lon', 'long', 'x', 'gnss_longitude', 'filter_lla_lon']), None)
@@ -4880,8 +5050,13 @@ def batch_process_csv(csv_path, ROOT_OUTPUT, HARD_DRIVE_ROOT, YOLO_VEHICLE, YOLO
     if modify_csv:
         cols_to_add = ['CAR', 'AUTO', 'BUS', 'TRUCK', 'MOTORBIKE']
         if choice == '4': cols_to_add.append('PEDESTRIAN')
+        cols_to_add.extend(['BICYCLE', 'MINI BUS'])
+        existing_cols_upper = {str(col).strip().upper(): col for col in df.columns}
         for c in cols_to_add:
-            if c not in df.columns: df[c] = ""
+            c_norm = c.strip().upper()
+            if c_norm not in existing_cols_upper:
+                df[c] = ""
+                existing_cols_upper[c_norm] = c
 
     out_name = csv_path.rsplit('.', 1)[0] + '_processed.csv'
     
@@ -4889,7 +5064,7 @@ def batch_process_csv(csv_path, ROOT_OUTPUT, HARD_DRIVE_ROOT, YOLO_VEHICLE, YOLO
         while True:
             try:
                 if is_header: data_to_write.to_csv(out_name, index=False)
-                else: pd.DataFrame([data_to_write]).to_csv(out_name, mode='a', header=False, index=False)
+                else: pd.DataFrame([data_to_write], columns=df.columns).to_csv(out_name, mode='a', header=False, index=False)
                 break 
             except PermissionError:
                 print(f"\n{UI.RED}{UI.BOLD}[BLOCKED] Windows denied access to save the file!{UI.RESET}")
@@ -4956,7 +5131,7 @@ def batch_process_csv(csv_path, ROOT_OUTPUT, HARD_DRIVE_ROOT, YOLO_VEHICLE, YOLO
         
     # --- IN-MEMORY OPTIMIZATION: LOAD AI ONCE ---
     print(f"\n{UI.CYAN}[INFO] Loading AI Models into RAM (This happens once)...{UI.RESET}")
-    veh_detector = PanoramicImageDetector(YOLO_VEHICLE) if choice in ['3', '4'] else None
+    veh_detector = PanoramicImageDetector(YOLO_VEHICLE, uvh_model_path=YOLO_UVH) if choice in ['3', '4'] else None
     ped_detector = PanoramicPedestrianDetector(YOLO_PED) if choice == '4' else None
     
     cached_registries = {}
@@ -5004,9 +5179,9 @@ def batch_process_csv(csv_path, ROOT_OUTPUT, HARD_DRIVE_ROOT, YOLO_VEHICLE, YOLO
         dur_val = float(row_dict[dur_col]) if dur_col else None
         
         if has_dur:
-            res = clips_pipeline(mapped_data, registry, OMNI_JSON, ROOT_OUTPUT, YOLO_VEHICLE, YOLO_PED, target_dt, action_choice=choice, batch_mode=True, save_media=save_media, batch_dur=dur_val, class_name=row_class)
+            res = clips_pipeline(mapped_data, registry, OMNI_JSON, ROOT_OUTPUT, YOLO_VEHICLE, YOLO_PED, target_dt, action_choice=choice, batch_mode=True, save_media=save_media, batch_dur=dur_val, class_name=row_class, YOLO_UVH_MODEL=YOLO_UVH)
         else:
-            res = frames_pipeline(mapped_data, registry, OMNI_JSON, ROOT_OUTPUT, YOLO_VEHICLE, YOLO_PED, target_dt, action_choice=choice, batch_mode=True, save_media=save_media, stitcher_cache=daily_stitcher_cache, date_key=date_key, veh_detector=veh_detector, ped_detector=ped_detector, class_name=row_class)
+            res = frames_pipeline(mapped_data, registry, OMNI_JSON, ROOT_OUTPUT, YOLO_VEHICLE, YOLO_PED, target_dt, action_choice=choice, batch_mode=True, save_media=save_media, stitcher_cache=daily_stitcher_cache, date_key=date_key, veh_detector=veh_detector, ped_detector=ped_detector, class_name=row_class, YOLO_UVH_MODEL=YOLO_UVH)
             
         if res == (None, None):
             row_dict['available'] = 'no'
@@ -5016,11 +5191,20 @@ def batch_process_csv(csv_path, ROOT_OUTPUT, HARD_DRIVE_ROOT, YOLO_VEHICLE, YOLO
             veh_counts, ped_count = res
             
             if choice in ['3', '4'] and modify_csv:
-                if not veh_counts: veh_counts = {'car': 0, 'auto': 0, 'bus': 0, 'truck': 0, 'motorbike': 0}
+                if not veh_counts: 
+                    veh_counts = {'car': 0, 'auto': 0, 'bus': 0, 'truck': 0, 'motorbike': 0, 'bicycle': 0, 'mini_bus': 0}
                 
                 for k, v in veh_counts.items():
                     if k.upper() in row_dict:
                         row_dict[k.upper()] = v
+
+                for col_k in list(row_dict.keys()):
+                    norm_k = str(col_k).strip().upper().replace('_', ' ').replace('-', ' ')
+                    if norm_k == 'BICYCLE':
+                        row_dict[col_k] = veh_counts.get('bicycle', 0)
+                    elif norm_k in ['MINI BUS', 'MINIBUS']:
+                        row_dict[col_k] = veh_counts.get('mini_bus', 0)
+
                 if choice == '4':
                     row_dict['PEDESTRIAN'] = ped_count if ped_count is not None else 0
                 
@@ -5044,6 +5228,10 @@ def main():
     YOLO_VEHICLE_MODEL = os.path.join(PROJECT_ROOT, "Vehicle_detection_360", "best.pt")
     if not os.path.exists(YOLO_VEHICLE_MODEL):
         YOLO_VEHICLE_MODEL = r"D:\MUMMAS\360ImageAnalysis_Vishwak\Vehicle_detection_360\best.pt"
+
+    YOLO_UVH_MODEL = os.path.join(PROJECT_ROOT, "models", "UVH-26", "weights", "YOLOv11-S", "UVH-26-MV-YOLOv11-S.pt")
+    if not os.path.exists(YOLO_UVH_MODEL):
+        YOLO_UVH_MODEL = r"D:\MUMMAS\360ImageAnalysis_Vishwak\models\UVH-26\weights\YOLOv11-S\UVH-26-MV-YOLOv11-S.pt"
 
     YOLO_PEDESTRIAN_MODEL = r"C:\viswak_MUMMAS_360degcamera\Insta360ImageAnalysis\yolo11m.pt"
     if not os.path.exists(YOLO_PEDESTRIAN_MODEL):
@@ -5113,7 +5301,7 @@ def main():
 
         if choice == '1':
             csv_in = UI.input_file("Enter path to Batch CSV/Excel file: ")
-            batch_process_csv(csv_in, ROOT_OUTPUT, HARD_DRIVE_ROOT, YOLO_VEHICLE_MODEL, YOLO_PEDESTRIAN_MODEL, OMNI_JSON)
+            batch_process_csv(csv_in, ROOT_OUTPUT, HARD_DRIVE_ROOT, YOLO_VEHICLE_MODEL, YOLO_PEDESTRIAN_MODEL, OMNI_JSON, YOLO_UVH_MODEL)
             continue
 
         # Variables for Unified Processing (Options 2, 3, & 4)
@@ -5302,9 +5490,9 @@ def main():
         if choice in ['2', '3']:
             # Option 2 (By Timestamp) & Option 3 (By GPS): Let the pipeline map the timestamp naturally. 
             if p_choice == '1':
-                frames_pipeline(mapped_data, registry, OMNI_JSON, ROOT_OUTPUT, YOLO_VEHICLE_MODEL, YOLO_PEDESTRIAN_MODEL, target_dt, class_name=single_class)
+                frames_pipeline(mapped_data, registry, OMNI_JSON, ROOT_OUTPUT, YOLO_VEHICLE_MODEL, YOLO_PEDESTRIAN_MODEL, target_dt, class_name=single_class, YOLO_UVH_MODEL=YOLO_UVH_MODEL)
             else:
-                clips_pipeline(mapped_data, registry, OMNI_JSON, ROOT_OUTPUT, YOLO_VEHICLE_MODEL, YOLO_PEDESTRIAN_MODEL, target_dt, batch_dur=clip_dur, class_name=single_class)
+                clips_pipeline(mapped_data, registry, OMNI_JSON, ROOT_OUTPUT, YOLO_VEHICLE_MODEL, YOLO_PEDESTRIAN_MODEL, target_dt, batch_dur=clip_dur, class_name=single_class, YOLO_UVH_MODEL=YOLO_UVH_MODEL)
                 
         elif choice == '4':
             # Option 4 (Manual Input): Force the pipeline to use the exact folder and frame.
@@ -5378,9 +5566,9 @@ def main():
                 UI.warn(f"Could not append manual frame to Master_Mapping.csv: {e}")
             
             if p_choice == '1':
-                frames_pipeline(mapped_data, registry, OMNI_JSON, ROOT_OUTPUT, YOLO_VEHICLE_MODEL, YOLO_PEDESTRIAN_MODEL, target_dt, override_meta=override_meta, class_name=single_class)
+                frames_pipeline(mapped_data, registry, OMNI_JSON, ROOT_OUTPUT, YOLO_VEHICLE_MODEL, YOLO_PEDESTRIAN_MODEL, target_dt, override_meta=override_meta, class_name=single_class, YOLO_UVH_MODEL=YOLO_UVH_MODEL)
             else:
-                clips_pipeline(mapped_data, registry, OMNI_JSON, ROOT_OUTPUT, YOLO_VEHICLE_MODEL, YOLO_PEDESTRIAN_MODEL, target_dt, override_meta=override_meta, class_name=single_class)
+                clips_pipeline(mapped_data, registry, OMNI_JSON, ROOT_OUTPUT, YOLO_VEHICLE_MODEL, YOLO_PEDESTRIAN_MODEL, target_dt, override_meta=override_meta, class_name=single_class, YOLO_UVH_MODEL=YOLO_UVH_MODEL)
 
 if __name__ == "__main__":
     # Add this line explicitly for Windows PyTorch multiprocessing
