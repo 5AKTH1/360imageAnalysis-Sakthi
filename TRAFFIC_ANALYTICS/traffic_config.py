@@ -129,6 +129,7 @@ def calculate_heavy_vehicle_percentage(counts: Dict[str, int]) -> float:
 
 # Default model path in repository
 DEFAULT_VEHICLE_MODEL_PATH: str = r"D:\MUMMAS\360ImageAnalysis_Vishwak\Vehicle_detection_360\best.pt"
+DEFAULT_UVH_MODEL_PATH: str = r"D:\MUMMAS\360ImageAnalysis_Vishwak\models\UVH-26\weights\YOLOv11-S\UVH-26-MV-YOLOv11-S.pt"
 
 # Base Ego-Vehicle exclusion polygon for 1920x960 resolution
 # Masks car roof hardware (left sensors and right lidar cylinder rack) while preserving visible road
@@ -161,6 +162,7 @@ STANDARDIZED_TRACK_COLUMNS: List[str] = [
     "ground_distance_m",
     "speed_kmh",
     "motion_state",
+    "is_lead_vehicle",
     "playback_seconds",
     "latitude",
     "longitude",
@@ -210,6 +212,62 @@ STATE_EVENT_COLUMNS: List[str] = [
     "vehicle_counts_by_class",
     "stationary_vehicle_ratio",
     "moving_vehicle_ratio",
+]
+
+# Single Unified Master CSV Filename across all sessions/parameters
+CONSOLIDATED_SUMMARY_CSV_NAME: str = "traffic_analytics_summary.csv"
+
+# Comprehensive columns for the Single Consolidated Master CSV
+CONSOLIDATED_SUMMARY_COLUMNS: List[str] = [
+    # 1. Identification & Timestamps
+    "session_name",
+    "start_timestamp_local",
+    "end_timestamp_local",
+    "video_duration_sec",
+    "frames_processed",
+    # 2. GPS Telemetry
+    "start_latitude",
+    "start_longitude",
+    "end_latitude",
+    "end_longitude",
+    # 3. Congestion State & Window Analytics
+    "overall_congestion_state",
+    "congestion_confidence",
+    "stop_and_go_intervals",
+    "idling_intervals",
+    "free_flow_intervals",
+    "total_evaluation_windows",
+    # 4. Total Vehicles & Kinematic Breakdown
+    "total_vehicles",
+    "active_moving_vehicles",
+    "queued_vehicles",
+    "curbside_parked_vehicles",
+    # 5. Vehicle Density (Vehicles / Image)
+    "avg_active_density",
+    "peak_active_density",
+    "avg_parked_density",
+    # 6. Lead Vehicle Proximity
+    "avg_lead_proximity_m",
+    "min_lead_proximity_m",
+    "lead_presence_ratio",
+    # 7. Heavy Vehicle Metrics
+    "heavy_vehicle_total",
+    "heavy_vehicle_percentage",
+    # 8. 8-Class Vehicle Breakdown
+    "cars",
+    "bus",
+    "trucks",
+    "motorcycles",
+    "auto_rickshaws",
+    "bicycles",
+    "farm_vehicles",
+    "animal_drawn_vehicles",
+    # 9. Pipeline & Performance Metadata
+    "speed_estimation_method",
+    "resolution",
+    "fps",
+    "processing_time_sec",
+    "processed_at",
 ]
 
 
@@ -272,6 +330,15 @@ class TrafficConfig:
     free_flow_moving_ratio_threshold: float = 0.65
     stop_and_go_ratio_threshold: float = 0.30
     min_vehicles_for_analysis: int = 1
+
+    # --- Lead Vehicle Proximity Settings ---
+    lead_corridor_half_width_meters: float = 2.0
+    lead_max_forward_distance_meters: float = 80.0
+
+    # --- Supplemental Model Settings (UVH for missing classes like bicycles) ---
+    enable_uvh_supplement: bool = True
+    uvh_model_path: Optional[str] = DEFAULT_UVH_MODEL_PATH
+    uvh_target_classes: List[str] = field(default_factory=lambda: ["bicycle"])
 
     # --- Filtering and Default Settings ---
     target_classes: Optional[Set[str]] = field(

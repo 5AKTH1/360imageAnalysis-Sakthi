@@ -120,6 +120,31 @@ class TestTrafficGeometry(unittest.TestCase):
         self.assertEqual(state, VehicleMotionState.MOVING)
         self.assertGreater(travel, 5.0)
 
+    def test_identify_lead_vehicle(self):
+        from TRAFFIC_ANALYTICS.traffic_geometry import identify_lead_vehicle
+
+        # Vehicle 1: ahead, center lane (x=0.5m, y=15m) -> candidates
+        # Vehicle 2: ahead, adjacent lane (x=4.0m, y=10m) -> outside corridor
+        # Vehicle 3: behind host vehicle (x=0.0m, y=-5m) -> behind
+        # Vehicle 4: ahead, center lane (x=-0.8m, y=25m) -> candidate but further than Vehicle 1
+        dets = [
+            {"id": 1, "x_rel": 0.5, "y_rel": 15.0, "ground_dist_m": 15.01},
+            {"id": 2, "x_rel": 4.0, "y_rel": 10.0, "ground_dist_m": 10.77},
+            {"id": 3, "x_rel": 0.0, "y_rel": -5.0, "ground_dist_m": 5.0},
+            {"id": 4, "x_rel": -0.8, "y_rel": 25.0, "ground_dist_m": 25.01},
+        ]
+        lead_id = identify_lead_vehicle(dets, corridor_half_width_m=2.0, max_forward_range_m=80.0)
+        # Should pick Vehicle 1 as closest ahead in host corridor
+        self.assertEqual(lead_id, 1)
+
+        # Clear corridor case
+        clear_dets = [
+            {"id": 2, "x_rel": 4.0, "y_rel": 10.0, "ground_dist_m": 10.77},
+            {"id": 3, "x_rel": 0.0, "y_rel": -5.0, "ground_dist_m": 5.0},
+        ]
+        self.assertIsNone(identify_lead_vehicle(clear_dets, corridor_half_width_m=2.0))
+
 
 if __name__ == "__main__":
     unittest.main()
+

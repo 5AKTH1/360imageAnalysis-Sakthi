@@ -143,29 +143,40 @@ The standalone 360 traffic pipeline (`TRAFFIC_ANALYTICS/traffic_pipeline.py`) dy
 2. **Vehicle density (`Vehicles/image`)**: Average vehicles per visible road (average vehicle detections per frame, plus peak visible instances).
 3. **Vehicle Congestion State Category (`Category`)**: Real-time classification into `Idling` / `Stop-and-Go` / `Free Flow`.
 
-### State-Specific Categorization Folders & Event CSVs:
-Rather than collapsing analytics into a single overall label, the pipeline slices continuous video feeds into temporal evaluation windows and segregates them into dedicated folders:
+### Consolidated Master CSV & State Categorization Folders:
+All traffic analytics parameters across all sessions reside under a single, neatly organized master CSV file (`traffic_analytics_summary.csv`). New runs append or update within this single file (creating a new file only when it does not exist), while event snapshots remain neatly filed in the dedicated congestion categories folders:
 ```
 output/
-├── traffic_metrics_report.csv       # High-level metrics report (Counts, Density, Congestion, Heavy Vehicles)
-├── traffic_summary.json            # Complete JSON machine-readable summary
-├── standardized_tracks.csv         # Frame-by-frame tracked vehicle logs with GPS coordinates
-├── congestion_windows.csv          # Rolling temporal windows with congestion metrics & GPS
-├── traffic_annotated.mp4           # Rendered 360° video with HUD and tracked bounding boxes
-└── congestion_categories/          # Categorized events and snapshot frames
-    ├── STOP_AND_GO/
-    │   └── <run_folder>/
-    │       ├── <run_folder>_STOP_AND_GO_events.csv
-    │       └── event_*.jpg
-    ├── IDLING/
-    │   └── <run_folder>/
-    │       ├── <run_folder>_IDLING_events.csv
-    │       └── event_*.jpg
-    └── FREE_FLOW/
-        └── <run_folder>/
-            ├── <run_folder>_FREE_FLOW_events.csv
-            └── event_*.jpg
+├── traffic_analytics_summary.csv    # Consolidated master CSV holding all session parameters across runs
+└── <run_folder>/
+    ├── traffic_annotated.mp4         # Rendered 360° video with HUD and tracked bounding boxes
+    ├── traffic_summary.json          # Machine-readable JSON summary
+    └── congestion_categories/       # Categorized events and snapshot frames
+        ├── STOP_AND_GO/
+        │   └── <run_folder>/
+        │       ├── <run_folder>_STOP_AND_GO_events.csv
+        │       └── event_*.jpg
+        ├── IDLING/
+        │   └── <run_folder>/
+        │       ├── <run_folder>_IDLING_events.csv
+        │       └── event_*.jpg
+        └── FREE_FLOW/
+            └── <run_folder>/
+                ├── <run_folder>_FREE_FLOW_events.csv
+                └── event_*.jpg
 ```
+
+#### Consolidated Master CSV Schema (`traffic_analytics_summary.csv`):
+Organized logically across 9 parameter categories (1 row per session/video):
+1. **Identification & Timestamps**: `session_name`, `start_timestamp_local`, `end_timestamp_local`, `video_duration_sec`, `frames_processed`
+2. **GPS Telemetry**: `start_latitude`, `start_longitude`, `end_latitude`, `end_longitude`
+3. **Congestion Analytics**: `overall_congestion_state`, `congestion_confidence`, `stop_and_go_intervals`, `idling_intervals`, `free_flow_intervals`, `total_evaluation_windows`
+4. **Vehicles & Kinematics**: `total_vehicles`, `active_moving_vehicles`, `queued_vehicles`, `curbside_parked_vehicles`
+5. **Vehicle Density**: `avg_active_density`, `peak_active_density`, `avg_parked_density` (Vehicles/image)
+6. **Lead Proximity**: `avg_lead_proximity_m`, `min_lead_proximity_m`, `lead_presence_ratio`
+7. **Heavy Vehicle Metrics**: `heavy_vehicle_total`, `heavy_vehicle_percentage`
+8. **8-Class Vehicle Breakdown**: `cars`, `bus`, `trucks`, `motorcycles`, `auto_rickshaws`, `bicycles`, `farm_vehicles`, `animal_drawn_vehicles`
+9. **Execution Metadata**: `speed_estimation_method`, `resolution`, `fps`, `processing_time_sec`, `processed_at`
 
 #### State Event CSV Format:
 Each `<run_folder>_<STATE>_events.csv` contains:
@@ -189,7 +200,7 @@ python TRAFFIC_ANALYTICS\traffic_pipeline.py
 Supports entering a multi-lens run directory (e.g., `D:\MUMMAS\31012026\CAMERA\run_20260131_121529_5450`), an ancestor directory (e.g., `D:\MUMMAS\31012026\CAMERA`), or a single video file.
 
 When multiple folders or sessions are detected, you are presented with clean options:
-- **`[1] Run ALL detected folders/sessions (N total) [DEFAULT]`**: Automatically processes all discovered runs in batch mode, generating per-session folders and an aggregated `batch_traffic_summary.csv`.
+- **`[1] Run ALL detected folders/sessions (N total) [DEFAULT]`**: Automatically processes all discovered runs in batch mode, updating the aggregated `traffic_analytics_summary.csv`.
 - **`[2] Select specific folder(s) to run`**: Displays the detected sessions and accepts single numbers (`1`), lists (`1, 3, 5`), ranges (`1-3`), or `all`.
 
 #### CLI Batch & Targeted Execution:

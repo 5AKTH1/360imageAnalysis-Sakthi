@@ -20,9 +20,11 @@ import csv
 import json
 import math
 import os
+import shutil
 import sys
 import time
 from collections import Counter, defaultdict
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
@@ -40,7 +42,10 @@ if __package__ is None or __package__ == "":
     from TRAFFIC_ANALYTICS.traffic_config import (
         CANONICAL_VEHICLE_CATEGORIES,
         CONGESTION_SUMMARY_COLUMNS,
+        CONSOLIDATED_SUMMARY_COLUMNS,
+        CONSOLIDATED_SUMMARY_CSV_NAME,
         DEFAULT_EGO_POLYGON,
+        DEFAULT_UVH_MODEL_PATH,
         DEFAULT_VEHICLE_MODEL_PATH,
         STANDARDIZED_TRACK_COLUMNS,
         STATE_EVENT_COLUMNS,
@@ -56,6 +61,7 @@ if __package__ is None or __package__ == "":
         equirectangular_to_ground_plane,
         filter_swallowed_boxes,
         get_dynamic_confidence_threshold,
+        identify_lead_vehicle,
         is_inside_ego_polygon,
         merge_cylindrical_seam_boxes,
     )
@@ -72,7 +78,10 @@ else:
     from .traffic_config import (
         CANONICAL_VEHICLE_CATEGORIES,
         CONGESTION_SUMMARY_COLUMNS,
+        CONSOLIDATED_SUMMARY_COLUMNS,
+        CONSOLIDATED_SUMMARY_CSV_NAME,
         DEFAULT_EGO_POLYGON,
+        DEFAULT_UVH_MODEL_PATH,
         DEFAULT_VEHICLE_MODEL_PATH,
         STANDARDIZED_TRACK_COLUMNS,
         STATE_EVENT_COLUMNS,
@@ -88,6 +97,7 @@ else:
         equirectangular_to_ground_plane,
         filter_swallowed_boxes,
         get_dynamic_confidence_threshold,
+        identify_lead_vehicle,
         is_inside_ego_polygon,
         merge_cylindrical_seam_boxes,
     )
@@ -120,6 +130,8 @@ class TrafficAnalyticsPipeline:
         output_dir: Optional[str] = None,
         target_fps: Optional[float] = None,
         save_video: bool = True,
+        uvh_model_path: Optional[str] = None,
+        enable_uvh_supplement: Optional[bool] = None,
         **kwargs: Any,
     ) -> None:
         self.config: TrafficConfig = config if config is not None else TrafficConfig()
@@ -143,6 +155,45 @@ class TrafficAnalyticsPipeline:
 
         # Resolve tracker configuration
         self.tracker_config = "bytetrack.yaml"
+
+        # Resolve UVH supplemental model for missing classes (e.g. bicycles)
+        enable_uvh = (
+            enable_uvh_supplement
+            if enable_uvh_supplement is not None
+            else getattr(self.config, "enable_uvh_supplement", True)
+        )
+        self.uvh_model = None
+        self.uvh_target_class_ids: List[int] = []
+
+        if enable_uvh:
+            cand_uvh_paths = [
+                uvh_model_path,
+                getattr(self.config, "uvh_model_path", None),
+                DEFAULT_UVH_MODEL_PATH,
+                os.path.join(
+                    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                    "models",
+                    "UVH-26",
+                    "weights",
+                    "YOLOv11-S",
+                    "UVH-26-MV-YOLOv11-S.pt",
+                ),
+            ]
+            chosen_uvh_path = next((p for p in cand_uvh_paths if p and os.path.exists(p)), None)
+            if chosen_uvh_path:
+                try:
+                    print(f"[INFO] Loading UVH Supplemental Model for missing classes: {chosen_uvh_path}...")
+                    self.uvh_model = YOLO(chosen_uvh_path)
+                    target_names = [t.lower().replace("-", "_").replace(" ", "_") for t in self.config.uvh_target_classes]
+                    for c_id, c_name in self.uvh_model.names.items():
+                        c_clean = str(c_name).lower().replace("-", "_").replace(" ", "_")
+                        if c_clean in target_names or (c_clean in ["bicycle", "cycle"] and "bicycle" in target_names):
+                            self.uvh_target_class_ids.append(c_id)
+                    found_names = [self.uvh_model.names[i] for i in self.uvh_target_class_ids]
+                    print(f"[INFO] UVH Supplemental Target Class IDs: {self.uvh_target_class_ids} ({found_names})")
+                except Exception as e:
+                    print(f"[WARNING] Could not load UVH model: {e}")
+                    self.uvh_model = None
 
         # Bounding box color palette for visual HUD
         self.class_colors = {
@@ -274,6 +325,7 @@ class TrafficAnalyticsPipeline:
         duration_seconds: Optional[float] = None,
         save_annotated_video: bool = False,
         target_fps: Optional[float] = None,
+        master_csv_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Run end-to-end traffic analytics on input video or multi-lens session.
@@ -467,6 +519,85 @@ class TrafficAnalyticsPipeline:
                         "ego_yaw_deg": ego_yaw,
                     })
 
+            # Supplemental UVH tracking for missing classes (e.g. bicycles)
+            if self.uvh_model is not None and self.uvh_target_class_ids:
+                try:
+                    uvh_res = self.uvh_model.track(
+                        frame,
+                        persist=True,
+                        verbose=False,
+                        conf=self.config.confidence_threshold,
+                        iou=self.config.iou_threshold,
+                        imgsz=self.config.inference_size,
+                        classes=self.uvh_target_class_ids,
+                        tracker=self.tracker_config,
+                        device=self.device,
+                    )[0]
+
+                    if uvh_res.boxes is not None and uvh_res.boxes.id is not None:
+                        u_boxes = uvh_res.boxes.xyxy.cpu().numpy().astype(float)
+                        u_ids = uvh_res.boxes.id.int().cpu().tolist()
+                        u_clss = uvh_res.boxes.cls.int().cpu().tolist()
+                        u_confs = uvh_res.boxes.conf.cpu().tolist()
+
+                        for box, t_id, cls_idx, conf in zip(u_boxes, u_ids, u_clss, u_confs):
+                            if box[3] < sky_y_limit:
+                                continue
+                            if is_panoramic and is_inside_ego_polygon(box, ego_polygon):
+                                continue
+                            elif not is_panoramic and box[3] > height * 0.98:
+                                continue
+
+                            raw_label = self.uvh_model.names.get(cls_idx, "")
+                            canonical_class = map_raw_class_to_canonical(raw_label)
+                            if not canonical_class:
+                                continue
+
+                            req_conf = get_dynamic_confidence_threshold(
+                                bbox_bottom_y=box[3],
+                                label=canonical_class,
+                                img_h=height,
+                                sky_y_limit=sky_y_limit,
+                                conf_far=self.config.conf_far,
+                                conf_close=self.config.conf_close,
+                            )
+                            if conf < req_conf:
+                                continue
+
+                            center_x = round((box[0] + box[2]) / 2.0, 2)
+                            center_y = round((box[1] + box[3]) / 2.0, 2)
+
+                            dist_m, x_rel, y_rel, _, _ = equirectangular_to_ground_plane(
+                                center_x=center_x,
+                                center_y=center_y,
+                                img_w=width,
+                                img_h=height,
+                                camera_height=self.config.camera_height_meters,
+                            )
+
+                            # Offset ID by 100000 to avoid ID collisions with primary model
+                            offset_id = 100000 + int(t_id)
+
+                            raw_frame_detections.append({
+                                "id": offset_id,
+                                "box": [float(box[0]), float(box[1]), float(box[2]), float(box[3])],
+                                "class_name": canonical_class,
+                                "raw_label": raw_label,
+                                "conf": round(float(conf), 3),
+                                "center_x": center_x,
+                                "center_y": center_y,
+                                "ground_dist_m": dist_m,
+                                "x_rel": x_rel,
+                                "y_rel": y_rel,
+                                "playback_seconds": playback_seconds,
+                                "latitude": current_lat,
+                                "longitude": current_lon,
+                                "ego_speed_mps": ego_spd,
+                                "ego_yaw_deg": ego_yaw,
+                            })
+                except Exception:
+                    pass
+
             # 5. Data Cleansing Filters: IoA Swallowed Boxes & Cylindrical Seam Wrap-Around
             cleansed_detections = filter_swallowed_boxes(
                 raw_frame_detections,
@@ -477,6 +608,19 @@ class TrafficAnalyticsPipeline:
                 img_w=width,
                 margin_ratio=self.config.seam_wrap_margin_ratio
             )
+
+            # 6. Identify Lead Vehicle directly ahead in host corridor
+            lead_tid = identify_lead_vehicle(
+                cleansed_detections,
+                corridor_half_width_m=self.config.lead_corridor_half_width_meters,
+                max_forward_range_m=self.config.lead_max_forward_distance_meters,
+            )
+            current_lead_det = None
+            for d in cleansed_detections:
+                is_lead = (d["id"] == lead_tid)
+                d["is_lead_vehicle"] = is_lead
+                if is_lead:
+                    current_lead_det = d
 
             frame_cache[frame_idx] = cleansed_detections
 
@@ -502,11 +646,13 @@ class TrafficAnalyticsPipeline:
                 c_name = d["class_name"]
                 t_id = d["id"]
                 cnf = d["conf"]
-                color = self.class_colors.get(c_name, (0, 255, 0))
-                cv2.rectangle(frame, (b[0], b[1]), (b[2], b[3]), color, 2)
+                is_lead = d.get("is_lead_vehicle", False)
+                color = (0, 255, 255) if is_lead else self.class_colors.get(c_name, (0, 255, 0))
+                cv2.rectangle(frame, (b[0], b[1]), (b[2], b[3]), color, 3 if is_lead else 2)
+                lead_prefix = "[*] LEAD " if is_lead else ""
                 cv2.putText(
                     frame,
-                    f"#{t_id} {c_name} {cnf:.2f} ({d['ground_dist_m']:.1f}m)",
+                    f"{lead_prefix}#{t_id} {c_name} {cnf:.2f} ({d['ground_dist_m']:.1f}m)",
                     (b[0], max(20, b[1] - 8)),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.48,
@@ -518,7 +664,7 @@ class TrafficAnalyticsPipeline:
                 cv2.polylines(frame, [ego_polygon], isClosed=True, color=(0, 0, 255), thickness=2)
 
             # Top HUD banner
-            cv2.rectangle(frame, (10, 10), (620, 225), (0, 0, 0), -1)
+            cv2.rectangle(frame, (10, 10), (640, 240), (0, 0, 0), -1)
             cv2.putText(frame, "360 TRAFFIC CONGESTION & ANALYTICS", (20, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2)
             state_color = (
                 (0, 255, 0) if current_state["state"] == "FREE_FLOW"
@@ -542,11 +688,24 @@ class TrafficAnalyticsPipeline:
                 (255, 255, 255),
                 1
             )
+            lead_disp_hud = (
+                f"Lead Proximity   : {current_lead_det['ground_dist_m']:.1f}m (#{current_lead_det['id']} {current_lead_det['class_name']})"
+                if current_lead_det else "Lead Proximity   : Clear Corridor (>80m)"
+            )
+            cv2.putText(
+                frame,
+                lead_disp_hud,
+                (20, 125),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.52,
+                (0, 255, 255) if current_lead_det else (180, 180, 180),
+                1
+            )
             ego_spd_kmh = ego_spd * 3.6
             cv2.putText(
                 frame,
                 f"Host Vehicle Ego : {ego_spd_kmh:.1f} km/h (Yaw: {ego_yaw:.1f}°)",
-                (20, 125),
+                (20, 155),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.52,
                 (0, 255, 200),
@@ -556,7 +715,7 @@ class TrafficAnalyticsPipeline:
             cv2.putText(
                 frame,
                 f"GPS Coordinates  : {gps_display}",
-                (20, 155),
+                (20, 185),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.48,
                 (200, 255, 255),
@@ -565,7 +724,7 @@ class TrafficAnalyticsPipeline:
             cv2.putText(
                 frame,
                 f"Frame: {frame_idx:05d} | Playback Time: {timestamp_str}s",
-                (20, 185),
+                (20, 215),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.48,
                 (200, 200, 200),
@@ -696,6 +855,7 @@ class TrafficAnalyticsPipeline:
                     "ground_distance_m": det["ground_dist_m"],
                     "speed_kmh": spd_kmh,
                     "motion_state": m_state.value if isinstance(m_state, VehicleMotionState) else str(m_state),
+                    "is_lead_vehicle": det.get("is_lead_vehicle", False),
                     "playback_seconds": det["playback_seconds"],
                     "latitude": det["latitude"],
                     "longitude": det["longitude"],
@@ -738,6 +898,18 @@ class TrafficAnalyticsPipeline:
         peak_active_density = max(active_counts_per_frame) if active_counts_per_frame else 0
 
         avg_parked_density = round(sum(parked_counts_per_frame) / max(1, frame_idx), 2) if parked_counts_per_frame else 0.0
+
+        # Lead vehicle proximity metrics
+        lead_proximities: List[float] = []
+        for f_i in sorted(frame_cache.keys()):
+            for det in frame_cache[f_i]:
+                if det.get("is_lead_vehicle"):
+                    lead_proximities.append(float(det["ground_dist_m"]))
+
+        avg_lead_proximity = round(float(np.mean(lead_proximities)), 2) if lead_proximities else None
+        min_lead_proximity = round(float(np.min(lead_proximities)), 2) if lead_proximities else None
+        lead_frames_count = len(lead_proximities)
+        lead_presence_ratio = round(lead_frames_count / max(1, frame_idx), 3)
 
         # -------------------------------------------------------------
         # PASS 6: Congestion Summary Windows Generation (with Physical Speeds)
@@ -830,6 +1002,15 @@ class TrafficAnalyticsPipeline:
                 "unit": "Vehicles/image",
                 "description": "Active road density (moving + queuing) vs. roadside parking density"
             },
+            "lead_vehicle_proximity_metrics": {
+                "average_distance_meters": avg_lead_proximity,
+                "minimum_distance_meters": min_lead_proximity,
+                "frames_with_lead_vehicle": lead_frames_count,
+                "lead_presence_ratio": lead_presence_ratio,
+                "corridor_half_width_meters": self.config.lead_corridor_half_width_meters,
+                "unit": "Metres",
+                "description": "Distance to the vehicle directly ahead in ego travel corridor"
+            },
             "vehicle_counts": vehicle_counts,
             "heavy_vehicle_metrics": {
                 "trucks_count": trucks_count,
@@ -848,49 +1029,91 @@ class TrafficAnalyticsPipeline:
             }
         }
 
-        # Save Main Summary JSON
+        # Extract telemetry bounds (start/end GPS & timestamps)
+        start_ts_local = ""
+        end_ts_local = ""
+        start_lat = ""
+        start_lon = ""
+        end_lat = ""
+        end_lon = ""
+
+        if imu_matcher is not None:
+            s_lat, s_lon, _, _, s_ts, _ = imu_matcher.get_telemetry(0.0)
+            e_lat, e_lon, _, _, e_ts, _ = imu_matcher.get_telemetry(round(frame_idx / fps, 3))
+            start_lat, start_lon, start_ts_local = str(s_lat), str(s_lon), str(s_ts)
+            end_lat, end_lon, end_ts_local = str(e_lat), str(e_lon), str(e_ts)
+
+        if not start_ts_local and congestion_windows:
+            start_ts_local = str(congestion_windows[0].get("start_timestamp_local", ""))
+            end_ts_local = str(congestion_windows[-1].get("end_timestamp_local", ""))
+            start_lat = str(congestion_windows[0].get("latitude", ""))
+            start_lon = str(congestion_windows[0].get("longitude", ""))
+            end_lat = str(congestion_windows[-1].get("latitude", ""))
+            end_lon = str(congestion_windows[-1].get("longitude", ""))
+
+        avg_lead_str = f"{avg_lead_proximity:.2f}" if avg_lead_proximity is not None else "N/A"
+        min_lead_str = f"{min_lead_proximity:.2f}" if min_lead_proximity is not None else "N/A"
+        video_dur_str = f"{frame_idx / fps:.2f}"
+
+        # Build comprehensive row for the single consolidated CSV
+        master_row: Dict[str, Any] = {
+            # 1. Identification & Timestamps
+            "session_name": resolved_folder,
+            "start_timestamp_local": start_ts_local,
+            "end_timestamp_local": end_ts_local,
+            "video_duration_sec": video_dur_str,
+            "frames_processed": frame_idx,
+            # 2. GPS Telemetry
+            "start_latitude": start_lat,
+            "start_longitude": start_lon,
+            "end_latitude": end_lat,
+            "end_longitude": end_lon,
+            # 3. Congestion State & Window Analytics
+            "overall_congestion_state": dominant_state,
+            "congestion_confidence": f"{avg_confidence:.2f}",
+            "stop_and_go_intervals": state_events_summary.get("STOP_AND_GO", 0),
+            "idling_intervals": state_events_summary.get("IDLING", 0),
+            "free_flow_intervals": state_events_summary.get("FREE_FLOW", 0),
+            "total_evaluation_windows": len(congestion_windows),
+            # 4. Total Vehicles & Kinematic Breakdown
+            "total_vehicles": total_vehicles,
+            "active_moving_vehicles": moving_total,
+            "queued_vehicles": queued_total,
+            "curbside_parked_vehicles": parked_total,
+            # 5. Vehicle Density (Vehicles / Image)
+            "avg_active_density": f"{avg_active_density:.2f}",
+            "peak_active_density": peak_active_density,
+            "avg_parked_density": f"{avg_parked_density:.2f}",
+            # 6. Lead Vehicle Proximity
+            "avg_lead_proximity_m": avg_lead_str,
+            "min_lead_proximity_m": min_lead_str,
+            "lead_presence_ratio": f"{lead_presence_ratio:.3f}",
+            # 7. Heavy Vehicle Metrics
+            "heavy_vehicle_total": trucks_count + bus_count,
+            "heavy_vehicle_percentage": f"{heavy_vehicle_pct:.2f}%",
+            # 8. 8-Class Vehicle Breakdown
+            "cars": vehicle_counts.get("cars", 0),
+            "bus": vehicle_counts.get("bus", 0),
+            "trucks": vehicle_counts.get("trucks", 0),
+            "motorcycles": vehicle_counts.get("motorcycles", 0),
+            "auto_rickshaws": vehicle_counts.get("auto_rickshaws", 0),
+            "bicycles": vehicle_counts.get("bicycles", 0),
+            "farm_vehicles": vehicle_counts.get("farm_vehicles", 0),
+            "animal_drawn_vehicles": vehicle_counts.get("animal_drawn_vehicles", 0),
+            # 9. Pipeline & Performance Metadata
+            "speed_estimation_method": self.config.motion_method,
+            "resolution": f"{width}x{height}",
+            "fps": f"{fps:.2f}",
+            "processing_time_sec": processing_time,
+            "processed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+        resolved_master_csv = master_csv_path or os.path.join(output_dir, CONSOLIDATED_SUMMARY_CSV_NAME)
+        self._update_consolidated_summary_csv(resolved_master_csv, master_row)
+
+        # Save Main Summary JSON (machine-readable)
         summary_json_path = os.path.join(output_dir, "traffic_summary.json")
         self._safe_write_json(summary_json_path, summary)
-
-        # Save Standardized Vehicle Tracks CSV
-        tracking_csv_path = os.path.join(output_dir, "standardized_tracks.csv")
-        self._safe_write_dict_csv(tracking_csv_path, STANDARDIZED_TRACK_COLUMNS, standardized_rows)
-
-        # Save Rolling Congestion Windows CSV
-        congestion_csv_path = os.path.join(output_dir, "congestion_windows.csv")
-        self._safe_write_dict_csv(congestion_csv_path, CONGESTION_SUMMARY_COLUMNS, congestion_windows)
-
-        # Standardized Traffic Metrics Report CSV
-        metrics_report_csv = os.path.join(output_dir, "traffic_metrics_report.csv")
-        report_rows = [
-            ["Metric", "Value", "Unit", "Description"],
-            ["Total vehicle count", total_vehicles, "Count", "Validated unique vehicles (flicker noise purged)"],
-            ["Active Moving Vehicles", moving_total, "Count", "Vehicles translating >= 5m along the roadway"],
-            ["Queued Vehicles", queued_total, "Count", "Vehicles stopped in traffic congestion"],
-            ["Curbside Parked Vehicles", parked_total, "Count", "Vehicles parked at curb (net travel < 3m)"],
-            ["Vehicle density", avg_active_density, "Vehicles/image", "Active road density (average per image/frame)"],
-            ["Peak vehicle density", peak_active_density, "Vehicles/image", "Maximum active vehicles visible simultaneously"],
-            ["Parked vehicle density", avg_parked_density, "Vehicles/image", "Average parked vehicles per frame"],
-            ["Vehicle Congestion State Category", dominant_state, "Category", "Idling / Stop-and-Go / Free Flow"],
-            ["Congestion Confidence", avg_confidence, "Score", "Average confidence of congestion classifications"],
-            ["Stop-and-Go Intervals", state_events_summary.get("STOP_AND_GO", 0), "Intervals", "Number of evaluated windows in Stop-and-Go state"],
-            ["Idling Intervals", state_events_summary.get("IDLING", 0), "Intervals", "Number of evaluated windows in Idling state"],
-            ["Free Flow Intervals", state_events_summary.get("FREE_FLOW", 0), "Intervals", "Number of evaluated windows in Free Flow state"],
-            ["Heavy Vehicle Total", trucks_count + bus_count, "Count", "Total trucks and buses detected"],
-            ["Heavy Vehicle Percentage", f"{heavy_vehicle_pct:.2f}%", "%", "(Trucks + Buses) / Total Vehicles * 100"],
-            ["Cars", vehicle_counts.get("cars", 0), "Count", "Passenger cars, sedans, SUVs, hatchbacks"],
-            ["Buses", vehicle_counts.get("bus", 0), "Count", "Transit, intercity, and mini buses"],
-            ["Trucks", vehicle_counts.get("trucks", 0), "Count", "Commercial trucks, lorries, and LCVs"],
-            ["Motorcycles", vehicle_counts.get("motorcycles", 0), "Count", "Motorcycles, scooters, and two-wheelers"],
-            ["Auto Rickshaws", vehicle_counts.get("auto_rickshaws", 0), "Count", "Three-wheeler auto-rickshaws and e-rickshaws"],
-            ["Bicycles", vehicle_counts.get("bicycles", 0), "Count", "Non-motorized bicycles"],
-            ["Farm Vehicles", vehicle_counts.get("farm_vehicles", 0), "Count", "Agricultural tractors and farm vehicles"],
-            ["Animal Drawn Vehicles", vehicle_counts.get("animal_drawn_vehicles", 0), "Count", "Animal-drawn carts"],
-            ["Total Frames Processed", frame_idx, "Frames", "Total video images evaluated"],
-            ["Video Duration", f"{frame_idx / fps:.2f}", "Seconds", "Total processed video duration"],
-            ["Speed Estimation Method", self.config.motion_method, "Method", "Flat-earth ground plane spherical unprojection + IMU ego cancellation"],
-        ]
-        self._safe_write_rows_csv(metrics_report_csv, report_rows)
 
         print("\n" + "=" * 70)
         print("           TRAFFIC ANALYTICS PIPELINE RESULTS")
@@ -902,6 +1125,8 @@ class TrafficAnalyticsPipeline:
         print(f"2. Vehicle density (Vehicles/image)     : {avg_active_density:.2f} active/img (Peak: {peak_active_density})")
         print(f"   - Curbside Parking Density           : {avg_parked_density:.2f} parked/img")
         print(f"3. Vehicle Congestion State Category   : {dominant_state} (Conf: {avg_confidence:.2f})")
+        lead_disp = f"{avg_lead_proximity:.2f} m (Min: {min_lead_proximity:.2f} m)" if avg_lead_proximity is not None else "Clear Corridor (>80m)"
+        print(f"4. Lead Vehicle Proximity (Metres)     : {lead_disp}")
         print("-" * 70)
         print("Congestion State Event Intervals:")
         print(f"  - Stop-and-Go : {state_events_summary.get('STOP_AND_GO', 0)} intervals -> congestion_categories/STOP_AND_GO/{resolved_folder}/")
@@ -909,16 +1134,87 @@ class TrafficAnalyticsPipeline:
         print(f"  - Free Flow   : {state_events_summary.get('FREE_FLOW', 0)} intervals -> congestion_categories/FREE_FLOW/{resolved_folder}/")
         print("-" * 70)
         print("Vehicle Count Breakdown by Category:")
-        for cat in CANONICAL_VEHICLE_CATEGORIES:
+        active_report_categories = [c for c in CANONICAL_VEHICLE_CATEGORIES if c != "animal_drawn_vehicles"]
+        for cat in active_report_categories:
             print(f"  - {cat.replace('_', ' ').title():<25}: {vehicle_counts[cat]}")
         print("-" * 70)
         print(f"Heavy Vehicles (Trucks + Bus)           : {trucks_count + bus_count}")
         print(f"Heavy Vehicle Percentage                : {heavy_vehicle_pct:.2f}%")
         print(f"Total Analysis Windows Evaluated        : {len(congestion_windows)}")
-        print(f"Reports & Categories saved to           : {output_dir}")
+        print(f"Consolidated Master CSV                 : {resolved_master_csv}")
+        print(f"State Categories & Media saved to       : {output_dir}")
         print("=" * 70)
 
         return summary
+
+    def _update_consolidated_summary_csv(self, csv_path: str, row_dict: Dict[str, Any]) -> str:
+        """
+        Append or update session row in the single consolidated master summary CSV.
+        Only creates a new file if it does not already exist.
+        If a session row with the same session_name already exists, updates that row in-place.
+        """
+        os.makedirs(os.path.dirname(os.path.abspath(csv_path)), exist_ok=True)
+        session_key = str(row_dict.get("session_name", "")).strip()
+
+        existing_rows: List[Dict[str, Any]] = []
+        updated = False
+
+        if os.path.exists(csv_path):
+            try:
+                with open(csv_path, mode="r", encoding="utf-8", newline="") as f:
+                    reader = csv.DictReader(f)
+                    for r in reader:
+                        if session_key and str(r.get("session_name", "")).strip() == session_key:
+                            merged_r = dict(r)
+                            merged_r.update({k: str(v) for k, v in row_dict.items()})
+                            existing_rows.append(merged_r)
+                            updated = True
+                        else:
+                            existing_rows.append(r)
+            except Exception as e:
+                print(f"[WARNING] Could not read existing master summary CSV ({e}). Rebuilding.")
+                existing_rows = []
+                updated = False
+
+        if not updated:
+            existing_rows.append({k: str(v) for k, v in row_dict.items()})
+
+        # Write to temporary file first for atomic replacement
+        temp_path = f"{csv_path}.tmp_{int(time.time() * 1000)}"
+        try:
+            with open(temp_path, mode="w", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=CONSOLIDATED_SUMMARY_COLUMNS, extrasaction="ignore")
+                writer.writeheader()
+                for r in existing_rows:
+                    writer.writerow(r)
+
+            # Atomic replace with retry for Windows file locks
+            for _ in range(5):
+                try:
+                    if os.path.exists(csv_path):
+                        os.replace(temp_path, csv_path)
+                    else:
+                        os.rename(temp_path, csv_path)
+                    break
+                except PermissionError:
+                    time.sleep(0.1)
+            else:
+                shutil.copy2(temp_path, csv_path)
+                try:
+                    os.remove(temp_path)
+                except Exception:
+                    pass
+            return csv_path
+        except PermissionError:
+            base, ext = os.path.splitext(csv_path)
+            alt_path = f"{base}_{int(time.time())}{ext}"
+            print(f"[WARNING] Master CSV '{csv_path}' is locked by an external application (e.g. Excel). Saved to '{alt_path}'.")
+            with open(alt_path, mode="w", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=CONSOLIDATED_SUMMARY_COLUMNS, extrasaction="ignore")
+                writer.writeheader()
+                for r in existing_rows:
+                    writer.writerow(r)
+            return alt_path
 
     def _safe_write_dict_csv(self, filepath: str, fieldnames: List[str], rows: List[Dict[str, Any]]) -> str:
         """Safely write dictionary rows to CSV, with graceful fallback if file is locked."""
@@ -1150,6 +1446,8 @@ def main():
     parser.add_argument("--output-dir", default=None, help="Path to directory where outputs will be saved.")
     parser.add_argument("--duration", default=None, help="Duration limit to process (e.g. '10m', '600s', '120', or 'all').")
     parser.add_argument("--model", default=DEFAULT_VEHICLE_MODEL_PATH, help="Path to YOLO best.pt model weights.")
+    parser.add_argument("--uvh-model", default=None, help="Path to supplemental UVH model weights for missing classes like bicycles.")
+    parser.add_argument("--no-uvh", action="store_true", help="Disable supplemental UVH model tracking.")
     parser.add_argument("--runtime-folder", default=None, help="Optional runtime folder identifier.")
     parser.add_argument("--save-video", action="store_true", default=True, help="Save annotated video with bounding boxes and HUD.")
     parser.add_argument("--no-video", action="store_false", dest="save_video", help="Disable saving annotated video.")
@@ -1236,21 +1534,35 @@ def main():
         if not output_dir:
             output_dir = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "output"))
 
-    pipeline = TrafficAnalyticsPipeline(model_path=args.model)
+    pipeline = TrafficAnalyticsPipeline(
+        model_path=args.model,
+        uvh_model_path=args.uvh_model,
+        enable_uvh_supplement=not args.no_uvh,
+    )
+
+    master_csv_path = os.path.join(output_dir, CONSOLIDATED_SUMMARY_CSV_NAME)
 
     if len(targets_to_run) == 1:
+        target = targets_to_run[0]
+        folder_name = os.path.basename(os.path.normpath(target))
+        if os.path.basename(output_dir) == folder_name:
+            target_output_dir = output_dir
+        else:
+            target_output_dir = os.path.join(output_dir, folder_name)
+        os.makedirs(target_output_dir, exist_ok=True)
+
         pipeline.process_video(
-            video_path=targets_to_run[0],
-            output_dir=output_dir,
-            runtime_folder=args.runtime_folder,
+            video_path=target,
+            output_dir=target_output_dir,
+            runtime_folder=args.runtime_folder or folder_name,
             duration_seconds=duration_sec,
             save_annotated_video=args.save_video,
             target_fps=args.fps,
+            master_csv_path=master_csv_path,
         )
+        print(f"\n[SUCCESS] Analytics complete! Master consolidated summary updated at: {master_csv_path}")
     else:
         print(f"\n[INFO] Starting Batch Processing for {len(targets_to_run)} sessions...")
-        batch_summaries: List[Dict[str, Any]] = []
-
         for idx, target in enumerate(targets_to_run, 1):
             folder_name = os.path.basename(os.path.normpath(target))
             target_output_dir = os.path.join(output_dir, folder_name)
@@ -1260,55 +1572,19 @@ def main():
             print(f"{'=' * 75}")
 
             try:
-                res = pipeline.process_video(
+                pipeline.process_video(
                     video_path=target,
                     output_dir=target_output_dir,
                     runtime_folder=folder_name,
                     duration_seconds=duration_sec,
                     save_annotated_video=args.save_video,
                     target_fps=args.fps,
+                    master_csv_path=master_csv_path,
                 )
-                res["folder_name"] = folder_name
-                batch_summaries.append(res)
             except Exception as e:
                 print(f"[ERROR] Failed processing '{folder_name}': {e}")
 
-        if batch_summaries:
-            batch_csv_path = os.path.join(output_dir, "batch_traffic_summary.csv")
-            batch_headers = [
-                "session_name",
-                "total_vehicles",
-                "active_vehicle_count",
-                "parked_vehicle_count",
-                "queued_vehicle_count",
-                "avg_active_density",
-                "peak_active_density",
-                "heavy_vehicle_percentage",
-                "overall_congestion_state",
-                "processing_time_sec",
-                "frames_processed",
-            ]
-            batch_rows = []
-            for s in batch_summaries:
-                dens = s.get("vehicle_density_metrics", {})
-                kin = s.get("kinematic_breakdown", {})
-                hv = s.get("heavy_vehicle_metrics", {})
-                cong = s.get("congestion_summary", {})
-                batch_rows.append({
-                    "session_name": s.get("folder_name", ""),
-                    "total_vehicles": s.get("total_vehicles_detected", 0),
-                    "active_vehicle_count": kin.get("active_moving_vehicles", 0),
-                    "parked_vehicle_count": kin.get("curbside_parked_vehicles", 0),
-                    "queued_vehicle_count": kin.get("queued_vehicles", 0),
-                    "avg_active_density": f"{dens.get('average_active_vehicles_per_image', 0.0):.2f}",
-                    "peak_active_density": dens.get("peak_active_vehicles_per_image", 0),
-                    "heavy_vehicle_percentage": f"{hv.get('heavy_vehicle_percentage', 0.0):.2f}%",
-                    "overall_congestion_state": cong.get("overall_state", "FREE_FLOW"),
-                    "processing_time_sec": s.get("processing_time_sec", 0.0),
-                    "frames_processed": s.get("total_frames_processed", 0),
-                })
-            pipeline._safe_write_dict_csv(batch_csv_path, batch_headers, batch_rows)
-            print(f"\n[SUCCESS] Batch processing finished! Aggregated summary saved to: {batch_csv_path}")
+        print(f"\n[SUCCESS] Batch processing finished! Master consolidated summary updated at: {master_csv_path}")
 
 
 if __name__ == "__main__":

@@ -436,3 +436,45 @@ def is_inside_ego_polygon(box: List[float], ego_polygon: np.ndarray) -> bool:
         return True
 
     return False
+
+
+# ============================================================================
+# 7. Lead Vehicle Proximity & Corridor Identification
+# ============================================================================
+
+def identify_lead_vehicle(
+    detections: List[Dict[str, Any]],
+    corridor_half_width_m: float = 2.0,
+    max_forward_range_m: float = 80.0
+) -> Optional[int]:
+    """
+    Identify the lead vehicle track ID directly ahead of the host vehicle within the travel corridor.
+
+    A vehicle is classified as the lead vehicle if:
+    1. It is longitudinally ahead of the ego camera (0.5m < Y_rel <= max_forward_range_m).
+    2. Its lateral displacement falls within the host travel lane corridor (|X_rel| <= corridor_half_width_m).
+    3. It has the minimum forward longitudinal distance (min Y_rel) among all candidate corridor vehicles.
+
+    Args:
+        detections: List of detection dictionaries containing 'id', 'x_rel', 'y_rel', 'ground_dist_m'.
+        corridor_half_width_m: Lateral corridor tolerance in meters (|X_rel| <= half_width).
+        max_forward_range_m: Maximum longitudinal forward horizon in meters.
+
+    Returns:
+        The integer track ID of the closest lead vehicle ahead, or None if the corridor is clear.
+    """
+    candidates: List[Tuple[float, int]] = []
+    for d in detections:
+        x_rel = float(d.get("x_rel", 0.0))
+        y_rel = float(d.get("y_rel", 0.0))
+        # Vehicle must be ahead and within the lateral travel corridor
+        if 0.5 < y_rel <= max_forward_range_m and abs(x_rel) <= corridor_half_width_m:
+            candidates.append((y_rel, d["id"]))
+
+    if not candidates:
+        return None
+
+    # Closest vehicle ahead (minimum forward longitudinal distance Y_rel)
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1]
+

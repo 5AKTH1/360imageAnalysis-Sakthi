@@ -190,7 +190,165 @@ class TestTrafficAnalyticsPipeline(unittest.TestCase):
         # Out-of-bounds gracefully handled
         self.assertEqual(parse_selection_indices("99", items), ["folder_a"])
 
+    def test_lead_vehicle_proximity_and_uvh_integration(self):
+        """Verify lead vehicle tracking columns and UVH bicycle supplement integration."""
+        from TRAFFIC_ANALYTICS.traffic_config import (
+            DEFAULT_UVH_MODEL_PATH,
+            STANDARDIZED_TRACK_COLUMNS,
+            TrafficConfig,
+        )
+
+        # 1. Verify standardized track columns contain is_lead_vehicle
+        self.assertIn("is_lead_vehicle", STANDARDIZED_TRACK_COLUMNS)
+
+        # 2. Verify config defaults
+        cfg = TrafficConfig()
+        self.assertTrue(cfg.enable_uvh_supplement)
+        self.assertEqual(cfg.uvh_target_classes, ["bicycle"])
+        self.assertEqual(cfg.lead_corridor_half_width_meters, 2.0)
+        self.assertEqual(cfg.lead_max_forward_distance_meters, 80.0)
+
+        # 3. Verify pipeline initialization with UVH model if weights exist
+        if os.path.exists(DEFAULT_UVH_MODEL_PATH) and os.path.exists(DEFAULT_VEHICLE_MODEL_PATH):
+            pipeline = TrafficAnalyticsPipeline(
+                model_path=DEFAULT_VEHICLE_MODEL_PATH,
+                uvh_model_path=DEFAULT_UVH_MODEL_PATH,
+                enable_uvh_supplement=True,
+            )
+            self.assertIsNotNone(pipeline.uvh_model)
+            self.assertGreater(len(pipeline.uvh_target_class_ids), 0)
+            # Check target class is bicycle
+            for cls_id in pipeline.uvh_target_class_ids:
+                raw_name = pipeline.uvh_model.names[cls_id].lower()
+                self.assertIn(raw_name, ["bicycle", "cycle"])
+
+    def test_consolidated_summary_columns_definition(self):
+        """Verify CONSOLIDATED_SUMMARY_COLUMNS includes all critical parameters across categories."""
+        from TRAFFIC_ANALYTICS.traffic_config import (
+            CONSOLIDATED_SUMMARY_COLUMNS,
+            CONSOLIDATED_SUMMARY_CSV_NAME,
+        )
+
+        self.assertEqual(CONSOLIDATED_SUMMARY_CSV_NAME, "traffic_analytics_summary.csv")
+
+        expected_fields = [
+            "session_name",
+            "start_timestamp_local",
+            "end_timestamp_local",
+            "video_duration_sec",
+            "frames_processed",
+            "start_latitude",
+            "start_longitude",
+            "end_latitude",
+            "end_longitude",
+            "overall_congestion_state",
+            "congestion_confidence",
+            "stop_and_go_intervals",
+            "idling_intervals",
+            "free_flow_intervals",
+            "total_evaluation_windows",
+            "total_vehicles",
+            "active_moving_vehicles",
+            "queued_vehicles",
+            "curbside_parked_vehicles",
+            "avg_active_density",
+            "peak_active_density",
+            "avg_parked_density",
+            "avg_lead_proximity_m",
+            "min_lead_proximity_m",
+            "lead_presence_ratio",
+            "heavy_vehicle_total",
+            "heavy_vehicle_percentage",
+            "cars",
+            "bus",
+            "trucks",
+            "motorcycles",
+            "auto_rickshaws",
+            "bicycles",
+            "farm_vehicles",
+            "animal_drawn_vehicles",
+            "speed_estimation_method",
+            "resolution",
+            "fps",
+            "processing_time_sec",
+            "processed_at",
+        ]
+
+        for field in expected_fields:
+            self.assertIn(field, CONSOLIDATED_SUMMARY_COLUMNS)
+
+    def test_update_consolidated_summary_csv_lifecycle(self):
+        """Verify _update_consolidated_summary_csv creates file on demand, appends, and updates."""
+        import csv
+        import tempfile
+        import shutil
+
+        temp_dir = tempfile.mkdtemp()
+        try:
+            csv_path = os.path.join(temp_dir, "traffic_analytics_summary.csv")
+            self.assertFalse(os.path.exists(csv_path))
+
+            # Dummy pipeline instance (no model needed for CSV helper test)
+            pipeline = TrafficAnalyticsPipeline.__new__(TrafficAnalyticsPipeline)
+
+            # 1. First run creates the new file
+            row1 = {
+                "session_name": "session_001",
+                "overall_congestion_state": "FREE_FLOW",
+                "total_vehicles": 15,
+                "cars": 10,
+                "bus": 2,
+                "trucks": 3,
+                "heavy_vehicle_percentage": "33.33%",
+            }
+            pipeline._update_consolidated_summary_csv(csv_path, row1)
+            self.assertTrue(os.path.exists(csv_path))
+
+            with open(csv_path, "r", encoding="utf-8") as f:
+                reader = list(csv.DictReader(f))
+                self.assertEqual(len(reader), 1)
+                self.assertEqual(reader[0]["session_name"], "session_001")
+                self.assertEqual(reader[0]["total_vehicles"], "15")
+                self.assertEqual(reader[0]["overall_congestion_state"], "FREE_FLOW")
+
+            # 2. Second run appends to existing file without creating a new file
+            row2 = {
+                "session_name": "session_002",
+                "overall_congestion_state": "STOP_AND_GO",
+                "total_vehicles": 42,
+                "cars": 30,
+                "bus": 5,
+                "trucks": 7,
+                "heavy_vehicle_percentage": "28.57%",
+            }
+            pipeline._update_consolidated_summary_csv(csv_path, row2)
+
+            with open(csv_path, "r", encoding="utf-8") as f:
+                reader = list(csv.DictReader(f))
+                self.assertEqual(len(reader), 2)
+                self.assertEqual(reader[0]["session_name"], "session_001")
+                self.assertEqual(reader[1]["session_name"], "session_002")
+                self.assertEqual(reader[1]["total_vehicles"], "42")
+
+            # 3. Re-running session_001 updates that session in-place
+            row1_updated = {
+                "session_name": "session_001",
+                "overall_congestion_state": "IDLING",
+                "total_vehicles": 20,
+            }
+            pipeline._update_consolidated_summary_csv(csv_path, row1_updated)
+
+            with open(csv_path, "r", encoding="utf-8") as f:
+                reader = list(csv.DictReader(f))
+                self.assertEqual(len(reader), 2)  # Still 2 rows, not 3!
+                self.assertEqual(reader[0]["session_name"], "session_001")
+                self.assertEqual(reader[0]["total_vehicles"], "20")
+                self.assertEqual(reader[0]["overall_congestion_state"], "IDLING")
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 

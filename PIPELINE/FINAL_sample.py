@@ -120,9 +120,11 @@ class UI:
         input(f"{UI.BOLD}Press Enter to return to the menu...{UI.RESET}")
 
     @staticmethod
-    def ask_yes_no(msg, timeout=15):
-        """Asks a yes/no question but defaults to YES if the user does not respond within 'timeout' seconds."""
-        print(f"{UI.YELLOW}{UI.BOLD}? {msg} [y/n] (Auto-Yes in {timeout}s): {UI.RESET}", end="", flush=True)
+    def ask_yes_no(msg, timeout=15, default=True):
+        """Asks a yes/no question with optional default and timeout."""
+        def_tag = "Y/n" if default else "y/N"
+        auto_tag = "YES" if default else "NO"
+        print(f"{UI.YELLOW}{UI.BOLD}? {msg} [{def_tag}] (Auto-{auto_tag} in {timeout}s): {UI.RESET}", end="", flush=True)
         
         start_time = time.time()
         ans = ""
@@ -137,8 +139,8 @@ class UI:
                         break
                     ans += char
                 if time.time() - start_time > timeout:
-                    print(f"\n{UI.MAGENTA}Timeout reached. Auto-selecting: YES{UI.RESET}")
-                    return True
+                    print(f"\n{UI.MAGENTA}Timeout reached. Auto-selecting: {auto_tag}{UI.RESET}")
+                    return default
                 time.sleep(0.05)
         else:           
             # Unix/Mac non-blocking input
@@ -148,15 +150,17 @@ class UI:
                     ans = sys.stdin.readline().strip()
                     break
                 if time.time() - start_time > timeout:
-                    print(f"\n{UI.MAGENTA}Timeout reached. Auto-selecting: YES{UI.RESET}")
-                    return True
+                    print(f"\n{UI.MAGENTA}Timeout reached. Auto-selecting: {auto_tag}{UI.RESET}")
+                    return default
 
         ans = ans.strip().lower()
+        if not ans:
+            return default
         if ans in ['n', 'no']: 
             return False
-        
-        # Default to Yes for 'y', 'yes', or any unrecognized input
-        return True
+        if ans in ['y', 'yes']:
+            return True
+        return default
 
 
 # ==========================================
@@ -5258,23 +5262,35 @@ def main():
         print(" 3) Single Process: By GPS Coordinates (Latitude, Longitude)")
         print(" 4) Single Process: By Folder Path & Time/Frame")
         print(" 5) Video Compression Tool (4K -> 1080p / 720p / 420p & Master Mapping)")
-        print(" 6) Categorize Existing Results in Output Directory by LCZ / Class Name")
-        print(f" {UI.RED}7) Quit{UI.RESET}\n")
+        print(" 6) 360° Video Stitch Tool (SIFT-Calibrated, Standalone/No Metadata)")
+        print(" 7) Categorize Existing Results in Output Directory by LCZ / Class Name")
+        print(f" {UI.RED}8) Quit{UI.RESET}\n")
         
-        choice = UI.input("Select an option (1-7) [e.g., 2]: ")
+        choice = UI.input("Select an option (1-8) [e.g., 2]: ")
 
-        if choice == '7':
+        if choice in ['8', 'q', 'quit', 'exit']:
             UI.clear()
             print(f"{UI.CYAN}Exiting. Goodbye!{UI.RESET}")
             break
 
-        if choice == '6':
+        if choice == '7':
             print(f"\n{UI.CYAN}--- Categorize Existing Results by LCZ / Class Name ---{UI.RESET}")
             target_dir = UI.input_dir(f"Enter Directory to categorize [default: {ROOT_OUTPUT}]: ", create_if_missing=False)
             if not target_dir:
                 target_dir = ROOT_OUTPUT
             ref_csv = UI.input(r"Enter reference CSV with LCZ Class (optional, press Enter to search default MUMMAS CSVs): ").strip()
             categorize_existing_results(target_dir, csv_path=ref_csv if ref_csv else None, verbose=True)
+            UI.pause()
+            continue
+
+        if choice == '6':
+            try:
+                from FINAL_stitch_only import run_stitch_only_interactive
+                suggested_src = HARD_DRIVE_ROOT if HARD_DRIVE_ROOT else r"D:\MUMMAS\MUMMAS DATA COLLECTION"
+                suggested_dst = os.path.join(ROOT_OUTPUT, "Stitched_Videos") if ROOT_OUTPUT else None
+                run_stitch_only_interactive(default_src=suggested_src, default_dst=suggested_dst, omni_json_path=OMNI_JSON)
+            except Exception as e:
+                UI.error(f"Error launching Stitch Tool: {e}")
             UI.pause()
             continue
 

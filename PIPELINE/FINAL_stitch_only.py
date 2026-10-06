@@ -445,6 +445,19 @@ def stitch_single_session(
     UI.success(f"High-Quality Stitched Video Saved: {stitched_output_path} ({file_size_mb:.1f} MB, {stitch_elapsed:.1f}s)")
     print(f"   Final Calibrated Orientations: {stitcher.LENS_ORIENTATIONS}")
 
+    # Extract and save first stitched frame as high-resolution preview image
+    try:
+        cap_out = cv2.VideoCapture(stitched_output_path)
+        if cap_out.isOpened():
+            ret_f, first_frame = cap_out.read()
+            if ret_f and first_frame is not None:
+                img_out_path = os.path.splitext(stitched_output_path)[0] + "_stitched_frame.jpg"
+                cv2.imwrite(img_out_path, first_frame)
+                UI.success(f"High-Quality Stitched Image Saved: {img_out_path}")
+        cap_out.release()
+    except Exception as e:
+        UI.warn(f"Could not extract preview image from stitched video: {e}")
+
     # Cleanup temporary cache if not requested to keep
     if not keep_cache and os.path.exists(work_dir):
         try:
@@ -534,8 +547,15 @@ def run_stitch_only_interactive(
             duration_sec = None
 
     # SIFT option (default True for highest quality)
-    run_sift = UI.ask_yes_no("Enable SIFT feature-based seam alignment & auto-tuning?", default=True)
-    keep_cache = UI.ask_yes_no("Keep intermediate undistorted video cache?", default=False)
+    try:
+        run_sift = UI.ask_yes_no("Enable SIFT feature-based seam alignment & auto-tuning?", default=True)
+    except TypeError:
+        run_sift = UI.ask_yes_no("Enable SIFT feature-based seam alignment & auto-tuning?")
+
+    try:
+        keep_cache = UI.ask_yes_no("Keep intermediate undistorted video cache?", default=False)
+    except TypeError:
+        keep_cache = UI.ask_yes_no("Keep intermediate undistorted video cache?")
 
     # 5. Execute Stitching
     UI.header(f"Starting Stitching Queue ({len(sessions)} session(s))")
