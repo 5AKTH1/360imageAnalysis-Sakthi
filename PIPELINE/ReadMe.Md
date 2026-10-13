@@ -4,6 +4,9 @@ Welcome! This application is designed to take raw data from a 6-lens 360-degree 
 
 If you have never used this tool before, this guide will walk you through exactly how to set up your files, organize your data, and run your first extraction.
 
+> [!NOTE]
+> 📖 **Mathematical Proof & Detection Validation Report:** For mathematical proofs, empirical validation of all metrics, and algorithmic justification for confidence thresholds, see [DETECTION_PROOF_AND_METRICS_VALIDATION.md](file:///d:/MUMMAS/360ImageAnalysis_Vishwak/DETECTION_PROOF_AND_METRICS_VALIDATION.md).
+
 ## 🛠️ Step 1: Preparing Your System
 Before you run the app, make sure your computer has the basic software required to run Python and process videos:
 * **Python 3.8+** installed on your system.

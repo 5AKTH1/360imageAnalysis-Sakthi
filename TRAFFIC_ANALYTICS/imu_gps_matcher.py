@@ -56,6 +56,7 @@ class IMUGPSMatcher:
                 header_found = False
                 lat_idx, lon_idx, t_idx, ts_local_idx, ts_utc_idx = 26, 27, 1, 4, 5
                 speed_idx, yaw_idx = -1, -1
+                vx_idx, vy_idx = -1, -1
 
                 for row in reader:
                     if not row:
@@ -76,8 +77,12 @@ class IMUGPSMatcher:
                                 ts_local_idx = i
                             elif c in ("timestamp_utc", "utc_timestamp"):
                                 ts_utc_idx = i
-                            elif c in ("speed_mps", "speed", "velocity_mps", "ego_speed"):
+                            elif c in ("speed_mps", "speed", "velocity_mps", "ego_speed", "ground_speed_mps", "speed_m_s"):
                                 speed_idx = i
+                            elif c in ("filter_vel_x", "vel_x", "velocity_x", "filter_twist_vx"):
+                                vx_idx = i
+                            elif c in ("filter_vel_y", "vel_y", "velocity_y", "filter_twist_vy"):
+                                vy_idx = i
                             elif c in ("yaw_deg", "filter_yaw", "heading", "yaw"):
                                 yaw_idx = i
                         continue
@@ -96,6 +101,13 @@ class IMUGPSMatcher:
                         if speed_idx >= 0 and len(row) > speed_idx:
                             try:
                                 sp = float(row[speed_idx])
+                            except ValueError:
+                                sp = 0.0
+                        elif vx_idx >= 0 and vy_idx >= 0 and len(row) > max(vx_idx, vy_idx):
+                            try:
+                                vx = float(row[vx_idx])
+                                vy = float(row[vy_idx])
+                                sp = float(np.hypot(vx, vy))
                             except ValueError:
                                 sp = 0.0
 

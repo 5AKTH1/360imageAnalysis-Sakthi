@@ -217,57 +217,48 @@ STATE_EVENT_COLUMNS: List[str] = [
 # Single Unified Master CSV Filename across all sessions/parameters
 CONSOLIDATED_SUMMARY_CSV_NAME: str = "traffic_analytics_summary.csv"
 
-# Comprehensive columns for the Single Consolidated Master CSV
+# Required columns for the Single Consolidated Master CSV (1 row per 5-second detection timestamp)
 CONSOLIDATED_SUMMARY_COLUMNS: List[str] = [
-    # 1. Identification & Timestamps
     "session_name",
-    "start_timestamp_local",
-    "end_timestamp_local",
-    "video_duration_sec",
-    "frames_processed",
-    # 2. GPS Telemetry
-    "start_latitude",
-    "start_longitude",
-    "end_latitude",
-    "end_longitude",
-    # 3. Congestion State & Window Analytics
-    "overall_congestion_state",
-    "congestion_confidence",
-    "stop_and_go_intervals",
-    "idling_intervals",
-    "free_flow_intervals",
-    "total_evaluation_windows",
-    # 4. Total Vehicles & Kinematic Breakdown
-    "total_vehicles",
-    "active_moving_vehicles",
-    "queued_vehicles",
-    "curbside_parked_vehicles",
-    # 5. Vehicle Density (Vehicles / Image)
-    "avg_active_density",
-    "peak_active_density",
-    "avg_parked_density",
-    # 6. Lead Vehicle Proximity
-    "avg_lead_proximity_m",
-    "min_lead_proximity_m",
-    "lead_presence_ratio",
-    # 7. Heavy Vehicle Metrics
-    "heavy_vehicle_total",
-    "heavy_vehicle_percentage",
-    # 8. 8-Class Vehicle Breakdown
-    "cars",
+    "timestamps",
+    "lat",
+    "long",
+    "Vehicle Congestion State Category",
+    "Lead Vehicle Proximity",
+    "Cars Count",
+    "Trucks Count",
+    "Motorcycles",
+    "Auto-rickshaws",
+    "Bicycles Count",
+    "Heavy vehicle percentage",
+    "Total vehicle count",
+    "Vehicle density",
+]
+
+# Required columns for Generic Detection/Count Records (Requirement 12)
+# Preserves run_folder_name, detection_timestamp, class, count, and statistical confidence
+GENERIC_COUNT_COLUMNS: List[str] = [
+    "run_folder_name",
+    "detection_timestamp",
+    "class",
+    "count",
+    "avg_confidence",
+]
+
+# Wide format for per-interval summary reporting across 5-second detection timestamps
+GENERIC_INTERVAL_SUMMARY_COLUMNS: List[str] = [
+    "run_folder_name",
+    "detection_timestamp",
+    "car",
+    "auto",
     "bus",
-    "trucks",
-    "motorcycles",
-    "auto_rickshaws",
-    "bicycles",
-    "farm_vehicles",
-    "animal_drawn_vehicles",
-    # 9. Pipeline & Performance Metadata
-    "speed_estimation_method",
-    "resolution",
-    "fps",
-    "processing_time_sec",
-    "processed_at",
+    "truck",
+    "motorbike",
+    "bicycle",
+    "mini_bus",
+    "pedestrian",
+    "total_vehicles",
+    "total_all",
 ]
 
 
@@ -282,6 +273,19 @@ class TrafficConfig:
     confidence_threshold: float = 0.25
     iou_threshold: float = 0.45
     inference_size: int = 640
+
+    # --- 5-Second Detection Cadence (Requirement 3 & 4) ---
+    # Sampling interval in seconds for traffic analytics (stitching cadence != detection cadence)
+    detection_sampling_interval_sec: float = 5.0
+
+    # --- SAHI Panoramic Slicing Settings (Requirement 10) ---
+    enable_sahi: bool = True
+    sahi_slice_width: int = 832
+    sahi_slice_height: int = 832
+    sahi_overlap_w: float = 0.25
+    sahi_overlap_h: float = 0.15
+    sahi_nms_threshold: float = 0.50
+    sahi_confidence_threshold: float = 0.20
 
     # --- Physical Camera & Geometry Settings ---
     # Camera mounting height in meters above flat roadway plane

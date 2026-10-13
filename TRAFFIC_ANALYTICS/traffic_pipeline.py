@@ -24,8 +24,9 @@ import shutil
 import sys
 import time
 from collections import Counter, defaultdict
-from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from datetime import datetime, timedelta
+import re
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import cv2
 import numpy as np
@@ -1055,61 +1056,111 @@ class TrafficAnalyticsPipeline:
         min_lead_str = f"{min_lead_proximity:.2f}" if min_lead_proximity is not None else "N/A"
         video_dur_str = f"{frame_idx / fps:.2f}"
 
-        # Build comprehensive row for the single consolidated CSV
-        master_row: Dict[str, Any] = {
-            # 1. Identification & Timestamps
-            "session_name": resolved_folder,
-            "start_timestamp_local": start_ts_local,
-            "end_timestamp_local": end_ts_local,
-            "video_duration_sec": video_dur_str,
-            "frames_processed": frame_idx,
-            # 2. GPS Telemetry
-            "start_latitude": start_lat,
-            "start_longitude": start_lon,
-            "end_latitude": end_lat,
-            "end_longitude": end_lon,
-            # 3. Congestion State & Window Analytics
-            "overall_congestion_state": dominant_state,
-            "congestion_confidence": f"{avg_confidence:.2f}",
-            "stop_and_go_intervals": state_events_summary.get("STOP_AND_GO", 0),
-            "idling_intervals": state_events_summary.get("IDLING", 0),
-            "free_flow_intervals": state_events_summary.get("FREE_FLOW", 0),
-            "total_evaluation_windows": len(congestion_windows),
-            # 4. Total Vehicles & Kinematic Breakdown
-            "total_vehicles": total_vehicles,
-            "active_moving_vehicles": moving_total,
-            "queued_vehicles": queued_total,
-            "curbside_parked_vehicles": parked_total,
-            # 5. Vehicle Density (Vehicles / Image)
-            "avg_active_density": f"{avg_active_density:.2f}",
-            "peak_active_density": peak_active_density,
-            "avg_parked_density": f"{avg_parked_density:.2f}",
-            # 6. Lead Vehicle Proximity
-            "avg_lead_proximity_m": avg_lead_str,
-            "min_lead_proximity_m": min_lead_str,
-            "lead_presence_ratio": f"{lead_presence_ratio:.3f}",
-            # 7. Heavy Vehicle Metrics
-            "heavy_vehicle_total": trucks_count + bus_count,
-            "heavy_vehicle_percentage": f"{heavy_vehicle_pct:.2f}%",
-            # 8. 8-Class Vehicle Breakdown
-            "cars": vehicle_counts.get("cars", 0),
-            "bus": vehicle_counts.get("bus", 0),
-            "trucks": vehicle_counts.get("trucks", 0),
-            "motorcycles": vehicle_counts.get("motorcycles", 0),
-            "auto_rickshaws": vehicle_counts.get("auto_rickshaws", 0),
-            "bicycles": vehicle_counts.get("bicycles", 0),
-            "farm_vehicles": vehicle_counts.get("farm_vehicles", 0),
-            "animal_drawn_vehicles": vehicle_counts.get("animal_drawn_vehicles", 0),
-            # 9. Pipeline & Performance Metadata
-            "speed_estimation_method": self.config.motion_method,
-            "resolution": f"{width}x{height}",
-            "fps": f"{fps:.2f}",
-            "processing_time_sec": processing_time,
-            "processed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        # Resolve exact base datetime for start_time and timestamps
+        base_dt = None
+        if start_ts_local:
+            base_dt = self._parse_iso_or_datetime(start_ts_local)
+
+        if base_dt is None and congestion_windows:
+            w_s_local = congestion_windows[0].get("start_timestamp_local", "")
+            if w_s_local:
+                base_dt = self._parse_iso_or_datetime(w_s_local)
+
+        if base_dt is None and is_multi_lens and session_dir:
+            meta_cand = os.path.join(session_dir, "session_meta.json")
+            if os.path.exists(meta_cand):
+                try:
+                    with open(meta_cand, "r", encoding="utf-8") as f:
+                        m = json.load(f)
+                        val = m.get("start_ist_str") or m.get("created_utc") or m.get("start_time")
+                        if val:
+                            base_dt = self._parse_iso_or_datetime(val)
+                except Exception:
+                    pass
+
+        if base_dt is None:
+            m_run = re.search(r"(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})", resolved_folder)
+            if m_run:
+                try:
+                    base_dt = datetime(
+                        int(m_run.group(1)), int(m_run.group(2)), int(m_run.group(3)),
+                        int(m_run.group(4)), int(m_run.group(5)), int(m_run.group(6))
+                    )
+                except Exception:
+                    pass
+
+        if base_dt is None:
+            base_dt = datetime.now()
+
+        # Single timestamp format: DD-MM-YYYY HH:MM:SS (each row advances by the 5s window stride)
+        ts_format = "%d-%m-%Y %H:%M:%S"
+        start_time_str = base_dt.strftime(ts_format)
+
+        state_display_map = {
+            "FREE_FLOW": "Free Flow",
+            "STOP_AND_GO": "Stop-and-Go",
+            "IDLING": "Idling",
         }
 
+        # Build comprehensive rows: 1 row per 5-second interval detection timestamp
+        master_rows: List[Dict[str, Any]] = []
+        for idx, w in enumerate(congestion_windows):
+            w_start_sec = float(w.get("start_timestamp", 0.0))
+            ts_dt = base_dt + timedelta(seconds=w_start_sec)
+            ts_str = ts_dt.strftime(ts_format)
+
+            st_raw = w.get("state", "FREE_FLOW")
+            st_display = state_display_map.get(st_raw, str(st_raw).replace("_", " ").title())
+
+            # Session totals (Heavy vehicle %, Total vehicle count, Vehicle density)
+            # are shown in a single row (the first row of the session); subsequent rows remain blank.
+            if idx == 0:
+                hv_pct_str = f"{heavy_vehicle_pct:.2f}%"
+                tot_veh_val = total_vehicles
+                veh_dens_str = f"{avg_active_density:.2f}"
+            else:
+                hv_pct_str = ""
+                tot_veh_val = ""
+                veh_dens_str = ""
+
+            master_rows.append({
+                "session_name": resolved_folder,
+                "timestamps": ts_str,
+                "lat": str(w.get("latitude", "")),
+                "long": str(w.get("longitude", "")),
+                "Vehicle Congestion State Category": st_display,
+                "Lead Vehicle Proximity": str(w.get("lead_proximity_m", "N/A")),
+                "Cars Count": w.get("cars_count", 0),
+                "Trucks Count": w.get("trucks_count", 0),
+                "Motorcycles": w.get("motorcycles_count", 0),
+                "Auto-rickshaws": w.get("auto_rickshaws_count", 0),
+                "Bicycles Count": w.get("bicycles_count", 0),
+                "Heavy vehicle percentage": hv_pct_str,
+                "Total vehicle count": tot_veh_val,
+                "Vehicle density": veh_dens_str,
+            })
+
+        if not master_rows:
+            st_display = state_display_map.get(dominant_state, "Free Flow")
+            master_rows.append({
+                "session_name": resolved_folder,
+                "timestamps": start_time_str,
+                "lat": start_lat,
+                "long": start_lon,
+                "Vehicle Congestion State Category": st_display,
+                "Lead Vehicle Proximity": avg_lead_str,
+                "Cars Count": vehicle_counts.get("cars", 0),
+                "Trucks Count": vehicle_counts.get("trucks", 0),
+                "Motorcycles": vehicle_counts.get("motorcycles", 0),
+                "Auto-rickshaws": vehicle_counts.get("auto_rickshaws", 0),
+                "Bicycles Count": vehicle_counts.get("bicycles", 0),
+                "Heavy vehicle percentage": f"{heavy_vehicle_pct:.2f}%",
+                "Total vehicle count": total_vehicles,
+                "Vehicle density": f"{avg_active_density:.2f}",
+            })
+
         resolved_master_csv = master_csv_path or os.path.join(output_dir, CONSOLIDATED_SUMMARY_CSV_NAME)
-        self._update_consolidated_summary_csv(resolved_master_csv, master_row)
+        self._update_consolidated_summary_csv(resolved_master_csv, master_rows)
 
         # Save Main Summary JSON (machine-readable)
         summary_json_path = os.path.join(output_dir, "traffic_summary.json")
@@ -1147,37 +1198,79 @@ class TrafficAnalyticsPipeline:
 
         return summary
 
-    def _update_consolidated_summary_csv(self, csv_path: str, row_dict: Dict[str, Any]) -> str:
+    @staticmethod
+    def _parse_iso_or_datetime(ts_str: Optional[str]) -> Optional[datetime]:
+        """Parse raw timestamp strings into datetime."""
+        if not ts_str:
+            return None
+        ts_clean = str(ts_str).strip()
+        try:
+            return datetime.fromisoformat(ts_clean.replace("Z", "").replace("z", ""))
+        except Exception:
+            pass
+        for fmt in (
+            "%Y-%m-%d %H:%M:%S.%f",
+            "%Y-%m-%d %H:%M:%S",
+            "%d-%m-%Y %H:%M:%S.%f",
+            "%d-%m-%Y %H:%M:%S",
+            "%Y/%m/%d %H:%M:%S",
+            "%d/%m/%Y %H:%M:%S",
+            "%Y-%m-%d_%H-%M-%S",
+            "%Y%m%d_%H%M%S",
+        ):
+            try:
+                return datetime.strptime(ts_clean, fmt)
+            except Exception:
+                pass
+        return None
+
+    def _update_consolidated_summary_csv(
+        self, csv_path: str, rows_or_row: Union[List[Dict[str, Any]], Dict[str, Any]]
+    ) -> str:
         """
-        Append or update session row in the single consolidated master summary CSV.
+        Append or update session rows in the single consolidated master summary CSV.
+        Each 5-second interval detection timestamp has its own row.
+        If a session with the same session_name already exists, replaces that session in-place.
         Only creates a new file if it does not already exist.
-        If a session row with the same session_name already exists, updates that row in-place.
         """
         os.makedirs(os.path.dirname(os.path.abspath(csv_path)), exist_ok=True)
-        session_key = str(row_dict.get("session_name", "")).strip()
+        if isinstance(rows_or_row, dict):
+            new_rows = [rows_or_row]
+        elif isinstance(rows_or_row, list):
+            new_rows = list(rows_or_row)
+        else:
+            new_rows = []
+
+        if not new_rows:
+            return csv_path
+
+        session_key = str(new_rows[0].get("session_name", "")).strip()
 
         existing_rows: List[Dict[str, Any]] = []
-        updated = False
+        replaced = False
 
         if os.path.exists(csv_path):
             try:
                 with open(csv_path, mode="r", encoding="utf-8", newline="") as f:
                     reader = csv.DictReader(f)
                     for r in reader:
-                        if session_key and str(r.get("session_name", "")).strip() == session_key:
-                            merged_r = dict(r)
-                            merged_r.update({k: str(v) for k, v in row_dict.items()})
-                            existing_rows.append(merged_r)
-                            updated = True
+                        r_sess = str(r.get("session_name", "")).strip()
+                        if session_key and r_sess == session_key:
+                            if not replaced:
+                                for nr in new_rows:
+                                    existing_rows.append({k: str(nr.get(k, "")) for k in CONSOLIDATED_SUMMARY_COLUMNS})
+                                replaced = True
                         else:
-                            existing_rows.append(r)
+                            cleaned_r = {k: str(r.get(k, "")) for k in CONSOLIDATED_SUMMARY_COLUMNS}
+                            existing_rows.append(cleaned_r)
             except Exception as e:
                 print(f"[WARNING] Could not read existing master summary CSV ({e}). Rebuilding.")
                 existing_rows = []
-                updated = False
+                replaced = False
 
-        if not updated:
-            existing_rows.append({k: str(v) for k, v in row_dict.items()})
+        if not replaced:
+            for nr in new_rows:
+                existing_rows.append({k: str(nr.get(k, "")) for k in CONSOLIDATED_SUMMARY_COLUMNS})
 
         # Write to temporary file first for atomic replacement
         temp_path = f"{csv_path}.tmp_{int(time.time() * 1000)}"
@@ -1357,6 +1450,23 @@ class TrafficAnalyticsPipeline:
             lat_val = mid_lat or (window_rows[0].get("latitude", "") if window_rows else "")
             lon_val = mid_lon or (window_rows[0].get("longitude", "") if window_rows else "")
 
+            lead_dists = [
+                float(r["ground_distance_m"])
+                for r in window_rows
+                if r.get("is_lead_vehicle") and r.get("ground_distance_m") is not None
+            ]
+            lead_prox_val = f"{np.mean(lead_dists):.2f}" if lead_dists else "N/A"
+
+            win_cars = class_counts.get("cars", 0)
+            win_trucks = class_counts.get("trucks", 0)
+            win_motorcycles = class_counts.get("motorcycles", 0)
+            win_auto = class_counts.get("auto_rickshaws", 0)
+            win_bicycles = class_counts.get("bicycles", 0)
+            win_bus = class_counts.get("bus", 0)
+            win_heavy = win_trucks + win_bus
+            win_total = sum(class_counts.values())
+            win_heavy_pct = f"{(win_heavy / win_total * 100):.2f}%" if win_total > 0 else "0.00%"
+
             congestion_windows.append({
                 "runtime_folder": runtime_folder,
                 "start_timestamp": f"{w_start:.3f}",
@@ -1377,6 +1487,13 @@ class TrafficAnalyticsPipeline:
                 "state": state_res["state"],
                 "confidence": state_res["confidence"],
                 "motion_method": self.config.motion_method,
+                "lead_proximity_m": lead_prox_val,
+                "cars_count": win_cars,
+                "trucks_count": win_trucks,
+                "motorcycles_count": win_motorcycles,
+                "auto_rickshaws_count": win_auto,
+                "bicycles_count": win_bicycles,
+                "heavy_vehicle_percentage": win_heavy_pct,
             })
 
         return congestion_windows

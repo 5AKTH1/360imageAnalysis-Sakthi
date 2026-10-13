@@ -1,0 +1,7 @@
+session_name,timestamps,lat,long,Vehicle Congestion State Category,Lead Vehicle Proximity,Cars Count,Trucks Count,Motorcycles,Auto-rickshaws,Bicycles Count,Heavy vehicle percentage,Total vehicle count,Vehicle density
+20260131_122000_session,31-01-2026 12:20:00,12.7046,80.1457,Free Flow,12.40,4,1,2,1,0,8.33%,96,7.42
+20260131_122000_session,31-01-2026 12:20:05,12.7047,80.1458,Free Flow,N/A,5,0,3,1,0,,,
+20260131_122000_session,31-01-2026 12:20:10,12.7048,80.1459,Stop-and-Go,6.85,7,1,4,2,1,,,
+20260131_122000_session,31-01-2026 12:20:15,12.7049,80.1460,Stop-and-Go,5.10,8,2,4,2,0,,,
+20260131_122000_session,31-01-2026 12:20:20,12.7050,80.1461,Idling,3.20,6,1,2,1,0,,,
+20260131_122000_session,31-01-2026 12:20:25,12.7051,80.1462,Free Flow,9.75,3,0,1,0,0,,,

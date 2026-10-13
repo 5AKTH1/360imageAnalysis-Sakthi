@@ -233,52 +233,25 @@ class TestTrafficAnalyticsPipeline(unittest.TestCase):
 
         expected_fields = [
             "session_name",
-            "start_timestamp_local",
-            "end_timestamp_local",
-            "video_duration_sec",
-            "frames_processed",
-            "start_latitude",
-            "start_longitude",
-            "end_latitude",
-            "end_longitude",
-            "overall_congestion_state",
-            "congestion_confidence",
-            "stop_and_go_intervals",
-            "idling_intervals",
-            "free_flow_intervals",
-            "total_evaluation_windows",
-            "total_vehicles",
-            "active_moving_vehicles",
-            "queued_vehicles",
-            "curbside_parked_vehicles",
-            "avg_active_density",
-            "peak_active_density",
-            "avg_parked_density",
-            "avg_lead_proximity_m",
-            "min_lead_proximity_m",
-            "lead_presence_ratio",
-            "heavy_vehicle_total",
-            "heavy_vehicle_percentage",
-            "cars",
-            "bus",
-            "trucks",
-            "motorcycles",
-            "auto_rickshaws",
-            "bicycles",
-            "farm_vehicles",
-            "animal_drawn_vehicles",
-            "speed_estimation_method",
-            "resolution",
-            "fps",
-            "processing_time_sec",
-            "processed_at",
+            "timestamps",
+            "lat",
+            "long",
+            "Vehicle Congestion State Category",
+            "Lead Vehicle Proximity",
+            "Cars Count",
+            "Trucks Count",
+            "Motorcycles",
+            "Auto-rickshaws",
+            "Bicycles Count",
+            "Heavy vehicle percentage",
+            "Total vehicle count",
+            "Vehicle density",
         ]
 
-        for field in expected_fields:
-            self.assertIn(field, CONSOLIDATED_SUMMARY_COLUMNS)
+        self.assertEqual(CONSOLIDATED_SUMMARY_COLUMNS, expected_fields)
 
     def test_update_consolidated_summary_csv_lifecycle(self):
-        """Verify _update_consolidated_summary_csv creates file on demand, appends, and updates."""
+        """Verify _update_consolidated_summary_csv creates file on demand, appends multi-row timestamps, and updates."""
         import csv
         import tempfile
         import shutil
@@ -291,59 +264,117 @@ class TestTrafficAnalyticsPipeline(unittest.TestCase):
             # Dummy pipeline instance (no model needed for CSV helper test)
             pipeline = TrafficAnalyticsPipeline.__new__(TrafficAnalyticsPipeline)
 
-            # 1. First run creates the new file
-            row1 = {
-                "session_name": "session_001",
-                "overall_congestion_state": "FREE_FLOW",
-                "total_vehicles": 15,
-                "cars": 10,
-                "bus": 2,
-                "trucks": 3,
-                "heavy_vehicle_percentage": "33.33%",
-            }
-            pipeline._update_consolidated_summary_csv(csv_path, row1)
+            # 1. First run creates the new file with multi-row timestamps
+            session1_rows = [
+                {
+                    "session_name": "session_001",
+                    "timestamps": "31-01-2026 12:15:30",
+                    "start_time": "2026-01-31 12:15:30",
+                    "end_time": "2026-01-31 12:20:30",
+                    "lat": "12.7046",
+                    "long": "80.1457",
+                    "Vehicle Congestion State Category": "Free Flow",
+                    "Lead Vehicle Proximity": "1.27",
+                    "Cars Count": 2,
+                    "Trucks Count": 1,
+                    "Motorcycles": 1,
+                    "Auto-rickshaws": 1,
+                    "Bicycles Count": 0,
+                    "Heavy vehicle percentage": "20.00%",
+                    "Total vehicle count": 15,
+                    "Vehicle density": "0.11",
+                },
+                {
+                    "session_name": "session_001",
+                    "timestamps": "31-01-2026 12:15:35",
+                    "lat": "12.7047",
+                    "long": "80.1458",
+                    "Vehicle Congestion State Category": "Free Flow",
+                    "Lead Vehicle Proximity": "1.30",
+                    "Cars Count": 3,
+                    "Trucks Count": 1,
+                    "Motorcycles": 2,
+                    "Auto-rickshaws": 1,
+                    "Bicycles Count": 0,
+                    "Heavy vehicle percentage": "",
+                    "Total vehicle count": "",
+                    "Vehicle density": "",
+                },
+            ]
+            pipeline._update_consolidated_summary_csv(csv_path, session1_rows)
             self.assertTrue(os.path.exists(csv_path))
-
-            with open(csv_path, "r", encoding="utf-8") as f:
-                reader = list(csv.DictReader(f))
-                self.assertEqual(len(reader), 1)
-                self.assertEqual(reader[0]["session_name"], "session_001")
-                self.assertEqual(reader[0]["total_vehicles"], "15")
-                self.assertEqual(reader[0]["overall_congestion_state"], "FREE_FLOW")
-
-            # 2. Second run appends to existing file without creating a new file
-            row2 = {
-                "session_name": "session_002",
-                "overall_congestion_state": "STOP_AND_GO",
-                "total_vehicles": 42,
-                "cars": 30,
-                "bus": 5,
-                "trucks": 7,
-                "heavy_vehicle_percentage": "28.57%",
-            }
-            pipeline._update_consolidated_summary_csv(csv_path, row2)
 
             with open(csv_path, "r", encoding="utf-8") as f:
                 reader = list(csv.DictReader(f))
                 self.assertEqual(len(reader), 2)
                 self.assertEqual(reader[0]["session_name"], "session_001")
-                self.assertEqual(reader[1]["session_name"], "session_002")
-                self.assertEqual(reader[1]["total_vehicles"], "42")
+                self.assertEqual(reader[0]["timestamps"], "31-01-2026 12:15:30")
+                self.assertEqual(reader[0]["Total vehicle count"], "15")
+                self.assertEqual(reader[0]["Vehicle density"], "0.11")
+                self.assertEqual(reader[0]["Heavy vehicle percentage"], "20.00%")
+                self.assertEqual(reader[0]["Vehicle Congestion State Category"], "Free Flow")
+                self.assertEqual(reader[1]["Total vehicle count"], "")
+                self.assertEqual(reader[1]["Vehicle density"], "")
+                self.assertEqual(reader[1]["Heavy vehicle percentage"], "")
 
-            # 3. Re-running session_001 updates that session in-place
-            row1_updated = {
-                "session_name": "session_001",
-                "overall_congestion_state": "IDLING",
-                "total_vehicles": 20,
-            }
-            pipeline._update_consolidated_summary_csv(csv_path, row1_updated)
+            # 2. Second session appends without overwriting
+            session2_rows = [
+                {
+                    "session_name": "session_002",
+                    "timestamps": "31-01-2026 16:34:15",
+                    "lat": "12.8282",
+                    "long": "80.1652",
+                    "Vehicle Congestion State Category": "Stop-and-Go",
+                    "Lead Vehicle Proximity": "1.10",
+                    "Cars Count": 5,
+                    "Trucks Count": 2,
+                    "Motorcycles": 3,
+                    "Auto-rickshaws": 2,
+                    "Bicycles Count": 1,
+                    "Heavy vehicle percentage": "15.38%",
+                    "Total vehicle count": 42,
+                    "Vehicle density": "0.58",
+                }
+            ]
+            pipeline._update_consolidated_summary_csv(csv_path, session2_rows)
 
             with open(csv_path, "r", encoding="utf-8") as f:
                 reader = list(csv.DictReader(f))
-                self.assertEqual(len(reader), 2)  # Still 2 rows, not 3!
+                self.assertEqual(len(reader), 3)
                 self.assertEqual(reader[0]["session_name"], "session_001")
-                self.assertEqual(reader[0]["total_vehicles"], "20")
-                self.assertEqual(reader[0]["overall_congestion_state"], "IDLING")
+                self.assertEqual(reader[2]["session_name"], "session_002")
+                self.assertEqual(reader[2]["Total vehicle count"], "42")
+
+            # 3. Re-running session_001 updates its rows in-place
+            session1_updated = [
+                {
+                    "session_name": "session_001",
+                    "timestamps": "31-01-2026 12:15:30",
+                    "start_time": "2026-01-31 12:15:30",
+                    "end_time": "2026-01-31 12:20:30",
+                    "lat": "12.7046",
+                    "long": "80.1457",
+                    "Vehicle Congestion State Category": "Idling",
+                    "Lead Vehicle Proximity": "1.00",
+                    "Cars Count": 4,
+                    "Trucks Count": 2,
+                    "Motorcycles": 1,
+                    "Auto-rickshaws": 1,
+                    "Bicycles Count": 0,
+                    "Heavy vehicle percentage": "25.00%",
+                    "Total vehicle count": 20,
+                    "Vehicle density": "0.15",
+                }
+            ]
+            pipeline._update_consolidated_summary_csv(csv_path, session1_updated)
+
+            with open(csv_path, "r", encoding="utf-8") as f:
+                reader = list(csv.DictReader(f))
+                self.assertEqual(len(reader), 2)  # session_001 replaced (1 row) + session_002 (1 row)
+                self.assertEqual(reader[0]["session_name"], "session_001")
+                self.assertEqual(reader[0]["Total vehicle count"], "20")
+                self.assertEqual(reader[0]["Vehicle Congestion State Category"], "Idling")
+                self.assertEqual(reader[1]["session_name"], "session_002")
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 

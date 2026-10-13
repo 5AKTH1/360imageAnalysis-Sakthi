@@ -39,6 +39,17 @@ try:
 except ImportError:
     print("[WARNING] 'supervision' or 'torch' not found. Tracking will fail.")
 
+# Optional import: Traffic Analytics Engine (SAHI, 5-second sampling cadence, generic count logs)
+try:
+    _script_dir_p = os.path.dirname(os.path.abspath(__file__))
+    _proj_root_p = os.path.dirname(_script_dir_p)
+    if _proj_root_p not in sys.path:
+        sys.path.insert(0, _proj_root_p)
+    from TRAFFIC_ANALYTICS.traffic_detector import TrafficAnalyticsEngine, SahiPanoramicDetector
+    TRAFFIC_ENGINE_AVAILABLE = True
+except Exception as _e_import:
+    TRAFFIC_ENGINE_AVAILABLE = False
+
 # ==========================================
 # 0. UI/UX DASHBOARD HELPERS
 # ==========================================
@@ -3002,8 +3013,12 @@ class ClipVideoUndistorter:
 
 
 class ClipVehicleDetector:
-    def __init__(self, model_path, uvh_model_path=None):
-        self.model = YOLO(model_path)
+    def __init__(self, model_path, uvh_model_path=None, detection_interval_sec=5.0):
+        self.model_path = model_path
+        self.uvh_model_path = uvh_model_path
+        self.detection_interval_sec = detection_interval_sec
+
+        self.model = YOLO(model_path) if YOLO else None
         self.colors = {
             'auto': (0, 165, 255), 
             'bus': (255, 0, 0), 
@@ -3015,7 +3030,7 @@ class ClipVehicleDetector:
         }
         self.excluded_classes = ['tractor', 'rickshaw', 'e-rickshaw', 'cart', 'person', 'cycle']
         self.CONF_FAR = 0.10
-        self.CONF_CLOSE = 0.18 # Match relaxed distortion threshold from image class
+        self.CONF_CLOSE = 0.18
 
         # Load UVH model for bicycle and mini bus
         self.uvh_model = None
@@ -3031,7 +3046,7 @@ class ClipVehicleDetector:
                 if os.path.exists(p):
                     uvh_model_path = p
                     break
-        if uvh_model_path and os.path.exists(uvh_model_path):
+        if uvh_model_path and os.path.exists(uvh_model_path) and YOLO:
             try:
                 self.uvh_model = YOLO(uvh_model_path)
                 for idx, name in self.uvh_model.names.items():
@@ -3045,15 +3060,13 @@ class ClipVehicleDetector:
                 self.uvh_model = None
 
     def setup_resolution(self, w, h):
-        ref_w = 1920 # Changed from 3328
-        ref_h = 960  # Changed from 998
-        
+        ref_w = 1920
+        ref_h = 960
         scale_x = w / ref_w
         scale_y = h / ref_h
-        
         self.SKY_Y_LIMIT = int((ref_h * 0.10) * scale_y)
-        self.VEHICLE_Y_LIMIT = int(788 * scale_y) # Scaled for 960
-        self.VIP_Y_LIMIT = int(595 * scale_y)     # Scaled for 960
+        self.VEHICLE_Y_LIMIT = int(788 * scale_y)
+        self.VIP_Y_LIMIT = int(595 * scale_y)
         
         base_polygon = np.array([
             [0, 660], [259, 752], [279, 735], [324, 733],
@@ -3062,7 +3075,6 @@ class ClipVehicleDetector:
             [1213, 736], [1274, 729], [1310, 704], [1377, 727],
             [1633, 657], [1919, 649], [2000, 2000], [-100, 2000]
         ], np.float32)
-        
         base_polygon[:, 0] *= scale_x
         base_polygon[:, 1] *= scale_y
         self.EGO_POLYGON = np.int32(base_polygon)
@@ -3076,255 +3088,209 @@ class ClipVehicleDetector:
                 ratio = 1.0
             else:
                 ratio = ((y_clamped - self.SKY_Y_LIMIT) / (self.VEHICLE_Y_LIMIT - self.SKY_Y_LIMIT)) ** 2 
-                
             thresh = self.CONF_FAR + (self.CONF_CLOSE - self.CONF_FAR) * ratio
-            
             if label == 'auto': thresh = max(thresh, 0.60) 
-            
-        # Absolute minimum of 0.27 for ALL vehicles
         return max(thresh, 0.27)
 
-    def process_video(self, video_path, output_path, json_path, meta, save_media=True):
-        start_time = time.perf_counter() 
-        
+    def process_video(self, video_path, output_path, json_path, meta, save_media=True, detection_interval_sec=None):
+        """
+        Process continuous stitched video with 5-Second Detection Sampling Cadence (Requirement 3 & 4).
+        Stitching is continuous and smooth. Detection sampling occurs at ~5-second timestamps:
+        12:15:00 -> detection
+        12:15:05 -> detection
+        12:15:10 -> detection
+        Tracks objects across intervals to preserve identities and prevent duplicate counting.
+        Produces standardized generic count output files (Requirement 12 & 13).
+        """
+        start_time = time.perf_counter()
+        interval = detection_interval_sec or self.detection_interval_sec or 5.0
+
+        # Delegate to high-performance TrafficAnalyticsEngine if available
+        if "TRAFFIC_ENGINE_AVAILABLE" in globals() and TRAFFIC_ENGINE_AVAILABLE:
+            try:
+                engine = TrafficAnalyticsEngine(
+                    vehicle_model_path=self.model_path,
+                    uvh_model_path=self.uvh_model_path,
+                    detection_interval_sec=interval,
+                )
+                live_counts, full_meta, generic_records, interval_summaries = engine.process_continuous_video_sampling(
+                    video_path=video_path,
+                    output_video_path=output_path,
+                    meta=meta,
+                    save_media=save_media,
+                    detection_interval_sec=interval,
+                )
+
+                # Export Generic Count CSV and JSON (Requirement 12)
+                out_dir = os.path.dirname(os.path.abspath(json_path))
+                engine.export_generic_counts_csv(generic_records, os.path.join(out_dir, "generic_counts.csv"))
+                engine.export_interval_summary_csv(interval_summaries, os.path.join(out_dir, "generic_interval_summary.csv"))
+
+                with open(os.path.join(out_dir, "generic_counts.json"), "w", encoding="utf-8") as gf:
+                    json.dump({"records": generic_records, "interval_summaries": interval_summaries}, gf, indent=4)
+
+                # Save vehicles.json with complete metadata
+                with open(json_path, "w", encoding="utf-8") as f:
+                    json.dump(full_meta, f, indent=4)
+
+                return live_counts
+            except Exception as e_engine:
+                print(f"[WARNING] TrafficAnalyticsEngine encountered an issue: {e_engine}. Falling back to internal detector.")
+
+        # Internal Fallback Implementation
         cap = cv2.VideoCapture(video_path)
         w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        fps = cap.get(cv2.CAP_PROP_FPS)
-        
+        fps = cap.get(cv2.CAP_PROP_FPS) or 29.97
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+        duration_sec = total_frames / fps
         self.setup_resolution(w, h)
-        
-        temp_id_hits = {}
-        frame_cache = {}      
-        frame_idx = 0
-        
-        # PASS 1: Tracking and Filtering
-        while cap.isOpened():
+
+        # Extract Run Folder Name and Base IST Datetime
+        run_name = "run_session"
+        if meta:
+            run_name = meta.get("source_folder") or meta.get("run_name") or meta.get("run_folder_name") or run_name
+        base_dt = None
+        if meta and meta.get("start_ist_str"):
+            try:
+                base_dt = datetime.fromisoformat(meta["start_ist_str"])
+            except Exception:
+                pass
+
+        # Calculate 5-second sampling timestamps
+        sample_times_sec = []
+        cur_t = 0.0
+        while cur_t < duration_sec:
+            sample_times_sec.append(cur_t)
+            cur_t += interval
+        if not sample_times_sec:
+            sample_times_sec = [0.0]
+
+        generic_records = []
+        interval_summaries = []
+        full_metadata = {
+            "source_file": video_path,
+            "run_folder_name": run_name,
+            "detection_interval_sec": interval,
+            "summary_counts": {},
+            "detections": [],
+            "inherited_meta": meta
+        }
+
+        tracker_file = r"C:\viswak_MUMMAS_360degcamera\Insta360ImageAnalysis\FINAL_custom_track.yaml"
+        if not os.path.exists(tracker_file):
+            local_tracker = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Vehicle_detection_360", "FINAL_custom_track.yaml")
+            tracker_file = local_tracker if os.path.exists(local_tracker) else "bytetrack.yaml"
+
+        live_counts = {name: 0 for name in ['car', 'auto', 'bus', 'truck', 'motorbike', 'bicycle', 'mini_bus']}
+        counted_ids = set()
+
+        for s_idx, t_sec in enumerate(sample_times_sec):
+            target_f = min(int(round(t_sec * fps)), total_frames - 1)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, target_f)
             ret, frame = cap.read()
-            if not ret: 
-                break
-                
-            # --- UPDATED TRACKER LOGIC ---
-            # Resolve tracker configuration
-            tracker_file = r"C:\viswak_MUMMAS_360degcamera\Insta360ImageAnalysis\FINAL_custom_track.yaml"
-            if not os.path.exists(tracker_file):
-                local_tracker = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Vehicle_detection_360", "FINAL_custom_track.yaml")
-                tracker_file = local_tracker if os.path.exists(local_tracker) else "bytetrack.yaml"
-                
-            # Primary model tracking
+            if not ret or frame is None:
+                continue
+
+            # Compute exact detection timestamp
+            sample_dt = (base_dt + timedelta(seconds=t_sec)) if base_dt else None
+            ts_str = sample_dt.strftime("%H:%M:%S") if sample_dt else f"T+{t_sec:.1f}s"
+
+            # Detection + Tracking
             results = self.model.track(
-                frame, 
-                persist=True, 
-                verbose=False, 
-                conf=0.27, 
-                iou=0.45, 
-                imgsz=1920, 
-                tracker=tracker_file
+                frame, persist=True, verbose=False, conf=0.25, iou=0.45, imgsz=1920, tracker=tracker_file
             )[0]
-            # -----------------------------
-            
-            temp_dets = []
+
+            frame_counts = defaultdict(int)
+            class_confs = defaultdict(list)
+            frame_log = {"sample_index": s_idx, "playback_sec": t_sec, "timestamp": ts_str, "frame": target_f, "objects": []}
+
             if results.boxes.id is not None:
                 boxes = results.boxes.xyxy.cpu().numpy().astype(int)
                 ids = results.boxes.id.int().cpu().tolist()
                 clss = results.boxes.cls.int().cpu().tolist()
                 confs = results.boxes.conf.cpu().tolist()
-                
+
                 for box, t_id, cls_idx, conf in zip(boxes, ids, clss, confs):
                     if box[3] < self.SKY_Y_LIMIT:
                         continue
-                    
                     check_y = int(box[3] - ((box[3] - box[1]) * 0.1))
                     bottom_center = (int((box[0] + box[2]) / 2), check_y)
-                    if cv2.pointPolygonTest(self.EGO_POLYGON, bottom_center, False) >= 0: 
+                    if cv2.pointPolygonTest(self.EGO_POLYGON, bottom_center, False) >= 0:
                         continue
-                        
                     raw_label = self.model.names[cls_idx]
-                    if raw_label in self.excluded_classes: 
+                    if raw_label in self.excluded_classes:
                         continue
-                        
                     req_conf = self.get_dynamic_threshold(box[3], raw_label)
-                    
-                    if raw_label != 'auto':
-                        if temp_id_hits.get(t_id, 0) > 3:
-                            req_conf = req_conf * 0.80
-                            
-                    if conf < req_conf: 
+                    if conf < req_conf:
                         continue
-                        
-                    temp_dets.append({
-                        'box': box, 
-                        'id': t_id, 
-                        'conf': round(conf, 3), 
-                        'lbl': raw_label
-                    })
 
-            # UVH model tracking for bicycle and mini-bus
-            if self.uvh_model is not None and self.uvh_target_classes:
-                try:
-                    uvh_res = self.uvh_model.track(
-                        source=frame,
-                        persist=True,
-                        verbose=False,
-                        conf=0.25,
-                        iou=0.45,
-                        imgsz=1920,
-                        classes=list(self.uvh_target_classes.keys()),
-                        tracker=tracker_file
-                    )[0]
+                    frame_counts[raw_label] += 1
+                    class_confs[raw_label].append(conf)
 
-                    if uvh_res.boxes.id is not None:
-                        u_boxes = uvh_res.boxes.xyxy.cpu().numpy().astype(int)
-                        u_ids = uvh_res.boxes.id.int().cpu().tolist()
-                        u_clss = uvh_res.boxes.cls.int().cpu().tolist()
-                        u_confs = uvh_res.boxes.conf.cpu().tolist()
-
-                        for box, t_id, cls_idx, conf in zip(u_boxes, u_ids, u_clss, u_confs):
-                            if box[3] < self.SKY_Y_LIMIT:
-                                continue
-                            check_y = int(box[3] - ((box[3] - box[1]) * 0.1))
-                            bottom_center = (int((box[0] + box[2]) / 2), check_y)
-                            if cv2.pointPolygonTest(self.EGO_POLYGON, bottom_center, False) >= 0:
-                                continue
-
-                            target_label = self.uvh_target_classes.get(cls_idx)
-                            if not target_label:
-                                continue
-
-                            req_conf = 0.20 if (target_label == 'mini_bus' and box[3] > self.VIP_Y_LIMIT) else 0.25
-                            if conf < req_conf:
-                                continue
-
-                            temp_dets.append({
-                                'box': box,
-                                'id': 100000 + int(t_id),
-                                'conf': round(conf, 3),
-                                'lbl': target_label
-                            })
-                except Exception:
-                    pass
-
-            valid_dets = []
-            for i in range(len(temp_dets)):
-                is_swallowed = False
-                det1 = temp_dets[i]
-                
-                for j in range(len(temp_dets)):
-                    if i == j: 
-                        continue
-                    det2 = temp_dets[j]
-                    
-                    if det2['lbl'] in ['bus', 'truck', 'mini_bus'] and det1['lbl'] not in ['bus', 'truck', 'mini_bus']:
-                        x_left = max(det1['box'][0], det2['box'][0])
-                        y_top = max(det1['box'][1], det2['box'][1])
-                        x_right = min(det1['box'][2], det2['box'][2])
-                        y_bottom = min(det1['box'][3], det2['box'][3])
-                        
-                        if x_right > x_left and y_bottom > y_top:
-                            inter_area = (x_right - x_left) * (y_bottom - y_top)
-                            box1_area = (det1['box'][2] - det1['box'][0]) * (det1['box'][3] - det1['box'][1])
-                            
-                            if (inter_area / box1_area) > 0.95 and det1['box'][3] <= det2['box'][3]: 
-                                is_swallowed = True
-                                break
-                                
-                if not is_swallowed: 
-                    valid_dets.append(det1)
-                    temp_id_hits[det1['id']] = temp_id_hits.get(det1['id'], 0) + 1
-                    
-            frame_cache[frame_idx] = valid_dets
-            frame_idx += 1
-            
-        cap.release()
-
-        # Temporal Smoothing
-        history_map = defaultdict(list)
-        conf_map = defaultdict(list)
-        
-        for f in frame_cache:
-            for det in frame_cache[f]:
-                history_map[det['id']].append(det['lbl'])
-                conf_map[det['id']].append(det['conf'])
-
-        master_id_map = {}
-        for t_id, history in history_map.items():
-            counts = Counter(history)
-            final_label = counts.most_common(1)[0][0]
-            
-            if final_label in ['motorbike', 'auto'] and counts.get('car', 0) / len(history) > 0.20: 
-                final_label = 'car'
-                
-            avg_conf = sum(conf_map[t_id]) / len(conf_map[t_id])
-            master_id_map[t_id] = {'label': final_label, 'avg_conf': round(avg_conf, 3)}
-
-        # PASS 2: Render
-        cap = cv2.VideoCapture(video_path)
-        out = cv2.VideoWriter(output_path, cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h)) if save_media else None
-        live_counts = {name: 0 for name in ['car', 'auto', 'bus', 'truck', 'motorbike', 'bicycle', 'mini_bus']}
-        counted_ids = set()
-        
-        full_metadata = {
-            "source_file": video_path, 
-            "summary_counts": {}, 
-            "detections": [], 
-            "inherited_meta": meta
-        }
-
-        frame_idx = 0
-        while cap.isOpened():
-            ret, frame = cap.read()
-            if not ret: 
-                break
-                
-            frame_log = {"frame": frame_idx, "objects": []}
-            current_dets = frame_cache.get(frame_idx, [])
-            
-            for det in current_dets:
-                if det['id'] in master_id_map:
-                    t_id = det['id']
-                    label = master_id_map[det['id']]['label']
-                    box = det['box']
-                    avg_c = master_id_map[det['id']]['avg_conf']
-                    
-                    if t_id not in counted_ids: 
-                        if label in live_counts:
-                            live_counts[label] += 1
+                    if t_id not in counted_ids:
+                        if raw_label in live_counts:
+                            live_counts[raw_label] += 1
                         counted_ids.add(t_id)
-                        
+
                     frame_log["objects"].append({
-                        "id": t_id, 
-                        "label": label, 
-                        "bbox": box.tolist(), 
-                        "avg_conf": avg_c
+                        "id": t_id, "label": raw_label, "bbox": box.tolist(), "conf": round(conf, 3)
                     })
-                    
-                    if save_media:
-                        color = self.colors.get(label, (255, 255, 255))
-                        cv2.rectangle(frame, (box[0], box[1]), (box[2], box[3]), color, 3) 
-            
-            if save_media:
-                cv2.polylines(frame, [self.EGO_POLYGON], isClosed=True, color=(0, 0, 255), thickness=2)
-                cv2.rectangle(frame, (10, 10), (270, 290), (0,0,0), -1) 
-                
-                for i, (v_type, count) in enumerate(live_counts.items()): 
-                    display_lbl = "MINI BUS" if v_type == 'mini_bus' else v_type.upper()
-                    cv2.putText(frame, f"{display_lbl}: {count}", (20, 75 + (i * 30)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-                
-                out.write(frame)
 
             full_metadata["detections"].append(frame_log)
-            frame_idx += 1
-            
+
+            # Record generic counts for this 5-second detection timestamp
+            for c_name in ['car', 'auto', 'bus', 'truck', 'motorbike', 'bicycle', 'mini_bus']:
+                c_cnt = frame_counts.get(c_name, 0)
+                avg_c = round(sum(class_confs[c_name]) / len(class_confs[c_name]), 3) if class_confs[c_name] else 0.0
+                display_lbl = "Mini Bus" if c_name == 'mini_bus' else c_name.capitalize()
+                generic_records.append({
+                    "run_folder_name": run_name,
+                    "detection_timestamp": ts_str,
+                    "class": display_lbl,
+                    "count": c_cnt,
+                    "avg_confidence": avg_c,
+                })
+
+            interval_summaries.append({
+                "run_folder_name": run_name,
+                "detection_timestamp": ts_str,
+                "car": frame_counts.get("car", 0),
+                "auto": frame_counts.get("auto", 0),
+                "bus": frame_counts.get("bus", 0),
+                "truck": frame_counts.get("truck", 0),
+                "motorbike": frame_counts.get("motorbike", 0),
+                "bicycle": frame_counts.get("bicycle", 0),
+                "mini_bus": frame_counts.get("mini_bus", 0),
+                "pedestrian": 0,
+                "total_vehicles": sum(frame_counts.values()),
+                "total_all": sum(frame_counts.values()),
+            })
+
         cap.release()
-        if out: out.release()
-        
+
+        # Export Generic Counts CSV & JSON (Requirement 12)
+        out_dir = os.path.dirname(os.path.abspath(json_path))
+        gen_csv_path = os.path.join(out_dir, "generic_counts.csv")
+        try:
+            with open(gen_csv_path, "w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=["run_folder_name", "detection_timestamp", "class", "count", "avg_confidence"])
+                writer.writeheader()
+                for r in generic_records:
+                    writer.writerow(r)
+
+            with open(os.path.join(out_dir, "generic_counts.json"), "w", encoding="utf-8") as gf:
+                json.dump({"records": generic_records, "interval_summaries": interval_summaries}, gf, indent=4)
+        except Exception as e_csv:
+            print(f"[WARNING] Could not export generic_counts.csv: {e_csv}")
+
         full_metadata["summary_counts"] = live_counts
         full_metadata["processing_time_sec"] = round(time.perf_counter() - start_time, 4)
-        
+
         if save_media:
-            with open(json_path, "w") as f: 
+            with open(json_path, "w", encoding="utf-8") as f:
                 json.dump(full_metadata, f, indent=4)
-            
+
         return live_counts
 
 
@@ -3667,9 +3633,12 @@ class ClipPedestrianDetector:
 # ==========================================
 
 class PanoramicImageDetector:
-    def __init__(self, model_path, uvh_model_path=None):
+    def __init__(self, model_path, uvh_model_path=None, enable_sahi=True):
         print(f"[INFO] Loading Model: {model_path}...")
-        self.model = YOLO(model_path)
+        self.model_path = model_path
+        self.uvh_model_path = uvh_model_path
+        self.enable_sahi = enable_sahi
+        self.model = YOLO(model_path) if YOLO else None
         self.colors = {
             'auto': (0, 165, 255), 'bus': (255, 0, 0), 'car': (0, 255, 0),
             'motorbike': (255, 255, 0), 'truck': (0, 0, 255),
@@ -3677,8 +3646,8 @@ class PanoramicImageDetector:
         }
         self.excluded_classes = ['tractor', 'rickshaw', 'e-rickshaw', 'cart', 'person', 'cycle']
         
-        self.SKY_Y_LIMIT = int(960 * 0.05)  # Changed 998 to 960
-        self.VEHICLE_Y_LIMIT = 788          # Scaled for 960
+        self.SKY_Y_LIMIT = int(960 * 0.05)
+        self.VEHICLE_Y_LIMIT = 788
         
         self.EGO_POLYGON = np.array([
             [0, 660], [259, 752], [279, 735], [324, 733],
@@ -3690,6 +3659,18 @@ class PanoramicImageDetector:
         
         self.CONF_FAR = 0.10        
         self.CONF_CLOSE = 0.18
+
+        # Initialize underlying SahiPanoramicDetector if available
+        self.sahi_detector = None
+        if "TRAFFIC_ENGINE_AVAILABLE" in globals() and TRAFFIC_ENGINE_AVAILABLE:
+            try:
+                self.sahi_detector = SahiPanoramicDetector(
+                    model_path=model_path,
+                    uvh_model_path=uvh_model_path,
+                    enable_sahi=enable_sahi,
+                )
+            except Exception as e_sahi:
+                print(f"[WARNING] SahiPanoramicDetector initialization note: {e_sahi}")
 
         # --- UVH MODEL INITIALIZATION ---
         self.uvh_model = None
@@ -3706,7 +3687,7 @@ class PanoramicImageDetector:
                     uvh_model_path = p
                     break
 
-        if uvh_model_path and os.path.exists(uvh_model_path):
+        if uvh_model_path and os.path.exists(uvh_model_path) and YOLO:
             try:
                 print(f"[INFO] Loading UVH Model for Bicycle & Mini-bus: {uvh_model_path}...")
                 self.uvh_model = YOLO(uvh_model_path)
@@ -3722,7 +3703,6 @@ class PanoramicImageDetector:
                 self.uvh_model = None
 
     def get_dynamic_threshold(self, bbox_bottom_y, label):
-        # 1. Calculate class-specific or distance-based thresholds
         if label in ['bus', 'truck']:
             thresh = 0.15 if bbox_bottom_y > 595 else 0.40  
         else:
@@ -3732,15 +3712,14 @@ class PanoramicImageDetector:
             else:
                 linear_ratio = (y_clamped - self.SKY_Y_LIMIT) / (self.VEHICLE_Y_LIMIT - self.SKY_Y_LIMIT)
                 ratio = linear_ratio ** 2 
-                
             thresh = self.CONF_FAR + (self.CONF_CLOSE - self.CONF_FAR) * ratio
-            
             if label == 'auto': thresh = max(thresh, 0.60) 
-
-        # 2. Enforce absolute minimum of 0.27 for all vehicles
         return max(thresh, 0.27)
 
     def process_single_image(self, image_path, output_path, meta=None, frame_arr=None, save_media=True):
+        """
+        Runs vehicle detection on a single panoramic image with SAHI slicing and generic count export.
+        """
         start_time = time.perf_counter() 
         
         if frame_arr is not None:
@@ -3749,213 +3728,124 @@ class PanoramicImageDetector:
             if not os.path.exists(image_path): 
                 UI.error(f"Image not found: {image_path}")
                 return {}
-
             frame = cv2.imread(image_path)
             if frame is None:
                 UI.error(f"Could not read image: {image_path}")
                 return {}
 
         h, w = frame.shape[:2]
-        
+
+        # Extract Run Folder Name & Detection Timestamp
+        run_name = "run_session"
+        ts_str = "00:00:00"
+        if meta:
+            run_name = meta.get("source_folder") or meta.get("run_name") or meta.get("run_folder_name") or run_name
+            if meta.get("ist_time"):
+                ts_str = str(meta["ist_time"]).split()[-1]
+            elif meta.get("start_ist_str"):
+                try:
+                    s_dt = datetime.fromisoformat(meta["start_ist_str"])
+                    ts_str = s_dt.strftime("%H:%M:%S")
+                except Exception:
+                    pass
+
+        # Use SAHI detector if available (Requirement 10)
+        filtered_boxes = []
+        filtered_confs = []
+        filtered_clss = []
+
+        if self.sahi_detector is not None:
+            sahi_dets = self.sahi_detector.detect_frame(frame)
+            for d in sahi_dets:
+                filtered_boxes.append(d["box"])
+                filtered_confs.append(d["conf"])
+                filtered_clss.append(d["lbl"])
+        else:
+            # Fallback to multi-scale inference
+            inference_scales = [1920] if w <= 1920 else [1920, 2560]
+            for size in inference_scales:
+                results = self.model.predict(source=frame, verbose=False, conf=0.25, iou=0.65, imgsz=size)[0]
+                if results.boxes is not None:
+                    boxes = results.boxes.xyxy.cpu().numpy().astype(int)
+                    clss = results.boxes.cls.int().cpu().tolist()
+                    confs = results.boxes.conf.cpu().tolist()
+                    for box, cls_idx, conf in zip(boxes, clss, confs):
+                        if box[3] < self.SKY_Y_LIMIT: continue 
+                        bottom_center = (int((box[0] + box[2]) / 2), int(box[3]))
+                        if cv2.pointPolygonTest(self.EGO_POLYGON, bottom_center, False) >= 0:
+                            continue
+                        raw_label = self.model.names[cls_idx]
+                        if raw_label in self.excluded_classes: continue
+                        req_conf = self.get_dynamic_threshold(box[3], raw_label)
+                        if conf < req_conf: continue
+                        filtered_boxes.append(box.tolist())
+                        filtered_confs.append(float(conf))
+                        filtered_clss.append(raw_label)
+
+        live_counts = {name: 0 for name in ['car', 'auto', 'bus', 'truck', 'motorbike', 'bicycle', 'mini_bus']}
+        class_confs = defaultdict(list)
         full_metadata = {
             "source_file": image_path,
+            "run_folder_name": run_name,
+            "detection_timestamp": ts_str,
             "resolution": f"{w}x{h}",
             "summary_counts": {},
             "objects": [],
             "inherited_meta": meta if meta else {}
         }
-        
-        all_boxes = []
-        all_confs = []
-        all_clss = []
-        
-        inference_scales = [2560, 3360]
-        
-        for size in inference_scales:
-            results = self.model.predict(source=frame, 
-                                         verbose=False, 
-                                         conf=0.27,  
-                                         iou=0.75, 
-                                         imgsz=size)[0]
-            
-            if results.boxes is not None:
-                boxes = results.boxes.xyxy.cpu().numpy().astype(int)
-                clss = results.boxes.cls.int().cpu().tolist()
-                confs = results.boxes.conf.cpu().tolist()
 
-                for box, cls_idx, conf in zip(boxes, clss, confs):
-                    if box[3] < self.SKY_Y_LIMIT: continue 
-                    
-                    bottom_center = (int((box[0] + box[2]) / 2), int(box[3]))
-                    if cv2.pointPolygonTest(self.EGO_POLYGON, bottom_center, False) >= 0:
-                        continue
-                    
-                    raw_label = self.model.names[cls_idx]
-                    if raw_label in self.excluded_classes: continue
+        for box, conf, raw_label in zip(filtered_boxes, filtered_confs, filtered_clss):
+            if raw_label in live_counts: 
+                live_counts[raw_label] += 1
+                class_confs[raw_label].append(conf)
+            full_metadata["objects"].append({
+                "label": raw_label, 
+                "bbox": box,
+                "confidence": round(conf, 3)
+            })
+            if save_media:
+                color = self.colors.get(raw_label, (255, 255, 255))
+                cv2.rectangle(frame, (box[0], box[1]), (box[2], box[3]), color, 3) 
+                cv2.putText(frame, f"{raw_label} {conf:.2f}", (box[0], box[1] - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
 
-                    req_conf = self.get_dynamic_threshold(box[3], raw_label)
-                    if conf < req_conf: continue
-                    
-                    all_boxes.append(box.tolist())
-                    all_confs.append(conf)
-                    all_clss.append(raw_label)
-
-        # UVH model inference for bicycle and mini bus
-        if self.uvh_model is not None and self.uvh_target_classes:
-            target_indices = list(self.uvh_target_classes.keys())
-            uvh_scales = [2560]
-            for size in uvh_scales:
-                uvh_results = self.uvh_model.predict(
-                    source=frame,
-                    verbose=False,
-                    conf=0.25,
-                    iou=0.75,
-                    imgsz=size,
-                    classes=target_indices
-                )[0]
-                
-                if uvh_results.boxes is not None:
-                    u_boxes = uvh_results.boxes.xyxy.cpu().numpy().astype(int)
-                    u_clss = uvh_results.boxes.cls.int().cpu().tolist()
-                    u_confs = uvh_results.boxes.conf.cpu().tolist()
-                    
-                    for box, cls_idx, conf in zip(u_boxes, u_clss, u_confs):
-                        if box[3] < self.SKY_Y_LIMIT: continue
-                        
-                        bottom_center = (int((box[0] + box[2]) / 2), int(box[3]))
-                        if cv2.pointPolygonTest(self.EGO_POLYGON, bottom_center, False) >= 0:
-                            continue
-                            
-                        target_label = self.uvh_target_classes.get(cls_idx)
-                        if not target_label: continue
-                        
-                        req_conf = 0.20 if (target_label == 'mini_bus' and box[3] > 595) else 0.25
-                        if conf < req_conf: continue
-                        
-                        all_boxes.append(box.tolist())
-                        all_confs.append(conf)
-                        all_clss.append(target_label)
-
-        live_counts = {name: 0 for name in ['car', 'auto', 'bus', 'truck', 'motorbike', 'bicycle', 'mini_bus']}
-        
-        # --- PRE-NMS: MODIFIED SWALLOWED BOX TRAP ---
-        valid_indices = []
-        for i in range(len(all_boxes)):
-            box1 = all_boxes[i]
-            label1 = all_clss[i]
-            
-            is_swallowed = False
-            for j in range(len(all_boxes)):
-                if i == j: continue
-                box2 = all_boxes[j]
-                label2 = all_clss[j]
-                
-                if label2 in ['bus', 'truck', 'mini_bus'] and label1 not in ['bus', 'truck', 'mini_bus']:
-                    x_left = max(box1[0], box2[0])
-                    y_top = max(box1[1], box2[1])
-                    x_right = min(box1[2], box2[2])
-                    y_bottom = min(box1[3], box2[3])
-                    
-                    if x_right > x_left and y_bottom > y_top:
-                        intersection_area = (x_right - x_left) * (y_bottom - y_top)
-                        box1_area = (box1[2] - box1[0]) * (box1[3] - box1[1])
-                        
-                        ioa = intersection_area / box1_area
-                        
-                        # Trigger only if strictly swallowed (>95%) AND physically overlapping height-wise
-                        if ioa > 0.95 and box1[3] <= box2[3]:
-                            is_swallowed = True
-                            break
-            
-            if not is_swallowed:
-                valid_indices.append(i)
-
-        filtered_boxes = [all_boxes[i] for i in valid_indices]
-        filtered_confs = [all_confs[i] for i in valid_indices]
-        filtered_clss = [all_clss[i] for i in valid_indices]
-
-        # --- CROSS-MODEL DEDUPLICATION ---
-        # If UVH detected mini_bus overlapping with generic bus/car, prefer mini_bus
-        # If UVH detected bicycle overlapping with motorbike, prefer bicycle
-        suppressed_by_uvh = set()
-        for i, (b1, l1, c1) in enumerate(zip(filtered_boxes, filtered_clss, filtered_confs)):
-            if l1 in ['mini_bus', 'bicycle']:
-                for j, (b2, l2, c2) in enumerate(zip(filtered_boxes, filtered_clss, filtered_confs)):
-                    if i == j or j in suppressed_by_uvh: continue
-                    if (l1 == 'mini_bus' and l2 in ['bus', 'car']) or (l1 == 'bicycle' and l2 == 'motorbike'):
-                        x_left = max(b1[0], b2[0])
-                        y_top = max(b1[1], b2[1])
-                        x_right = min(b1[2], b2[2])
-                        y_bottom = min(b1[3], b2[3])
-                        if x_right > x_left and y_bottom > y_top:
-                            inter = (x_right - x_left) * (y_bottom - y_top)
-                            area2 = (b2[2] - b2[0]) * (b2[3] - b2[1])
-                            area1 = (b1[2] - b1[0]) * (b1[3] - b1[1])
-                            iou = inter / (area1 + area2 - inter)
-                            if iou > 0.50:
-                                suppressed_by_uvh.add(j)
-
-        if suppressed_by_uvh:
-            filtered_boxes = [b for idx, b in enumerate(filtered_boxes) if idx not in suppressed_by_uvh]
-            filtered_confs = [c for idx, c in enumerate(filtered_confs) if idx not in suppressed_by_uvh]
-            filtered_clss = [l for idx, l in enumerate(filtered_clss) if idx not in suppressed_by_uvh]
-
-        # --- FIXED: CLASS-AWARE NMS ---
-        indices_to_keep = []
-        if len(filtered_boxes) > 0:
-            cv_boxes = [[b[0], b[1], b[2] - b[0], b[3] - b[1]] for b in filtered_boxes]
-            
-            # Process NMS per object class to prevent Cars deleting Bikes, etc.
-            unique_classes = set(filtered_clss)
-            for u_cls in unique_classes:
-                cls_indices = [idx for idx, c in enumerate(filtered_clss) if c == u_cls]
-                cls_boxes = [cv_boxes[idx] for idx in cls_indices]
-                cls_confs = [filtered_confs[idx] for idx in cls_indices]
-                
-                # NMS threshold raised to 0.65 (boxes must be 65% overlapping to be deleted)
-                nms_res = cv2.dnn.NMSBoxes(cls_boxes, cls_confs, score_threshold=0.0, nms_threshold=0.65)
-                
-                if len(nms_res) > 0:
-                    nms_res = nms_res.flatten() if hasattr(nms_res, 'flatten') else nms_res
-                    for i in nms_res:
-                        indices_to_keep.append(cls_indices[i])
-            
-            # Draw kept boxes
-            for i in indices_to_keep:
-                box = filtered_boxes[i]
-                conf = filtered_confs[i]
-                raw_label = filtered_clss[i]
-                
-                if raw_label in live_counts: 
-                    live_counts[raw_label] += 1
-                
-                full_metadata["objects"].append({
-                    "label": raw_label, 
-                    "bbox": box,
-                    "confidence": round(conf, 3)
-                })
-
-                if save_media:
-                    color = self.colors.get(raw_label, (255, 255, 255))
-                    cv2.rectangle(frame, (box[0], box[1]), (box[2], box[3]), color, 3) 
-                    label_text = f"{raw_label} {conf:.2f}"
-                    cv2.putText(frame, label_text, (box[0], box[1] - 10), 
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
-                
-        # Draw the custom Ego-Vehicle exclusion zone
+        # Draw HUD & Ego Polygon
         if save_media:
             cv2.polylines(frame, [self.EGO_POLYGON], isClosed=True, color=(0, 0, 255), thickness=2)
-
-            # --- DRAW COUNTER OVERLAY ---
             cv2.rectangle(frame, (10, 10), (270, 290), (0,0,0), -1) 
             cv2.putText(frame, "VEHICLE COUNT", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
             for i, (v_type, count) in enumerate(live_counts.items()):
                 display_label = "MINI BUS" if v_type == 'mini_bus' else v_type.upper()
-                text = f"{display_label}: {count}"
-                cv2.putText(frame, text, (20, 75 + (i * 30)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-
+                cv2.putText(frame, f"{display_label}: {count}", (20, 75 + (i * 30)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
             cv2.imwrite(output_path, frame)
-    
+
+        # Export Generic Counts CSV & JSON (Requirement 12)
+        out_dir = os.path.dirname(os.path.abspath(output_path))
+        generic_records = []
+        for c_name in ['car', 'auto', 'bus', 'truck', 'motorbike', 'bicycle', 'mini_bus']:
+            c_cnt = live_counts.get(c_name, 0)
+            avg_c = round(sum(class_confs[c_name]) / len(class_confs[c_name]), 3) if class_confs[c_name] else 0.0
+            display_lbl = "Mini Bus" if c_name == 'mini_bus' else c_name.capitalize()
+            generic_records.append({
+                "run_folder_name": run_name,
+                "detection_timestamp": ts_str,
+                "class": display_lbl,
+                "count": c_cnt,
+                "avg_confidence": avg_c,
+            })
+
+        try:
+            gen_csv_path = os.path.join(out_dir, "generic_counts.csv")
+            with open(gen_csv_path, "w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=["run_folder_name", "detection_timestamp", "class", "count", "avg_confidence"])
+                writer.writeheader()
+                for r in generic_records:
+                    writer.writerow(r)
+
+            with open(os.path.join(out_dir, "generic_counts.json"), "w", encoding="utf-8") as gf:
+                json.dump({"records": generic_records}, gf, indent=4)
+        except Exception as e_csv:
+            print(f"[WARNING] Could not export generic_counts.csv: {e_csv}")
+
         json_output = output_path.replace(".jpg", ".json").replace(".png", ".json")
         full_metadata["summary_counts"] = live_counts
         full_metadata["processing_time_sec"] = round(time.perf_counter() - start_time, 4)
@@ -5212,6 +5102,35 @@ def batch_process_csv(csv_path, ROOT_OUTPUT, HARD_DRIVE_ROOT, YOLO_VEHICLE, YOLO
                 if choice == '4':
                     row_dict['PEDESTRIAN'] = ped_count if ped_count is not None else 0
                 
+                # Aggregate generic count records into Master_Generic_Counts.csv (Requirement 12 & 13)
+                try:
+                    master_gen_csv = os.path.join(ROOT_OUTPUT, "Master_Generic_Counts.csv")
+                    row_run_name = os.path.basename(json_folder) if json_folder else "run_session"
+                    file_ex = os.path.exists(master_gen_csv)
+                    with open(master_gen_csv, "a", newline="", encoding="utf-8") as mgf:
+                        writer = csv.DictWriter(mgf, fieldnames=["run_folder_name", "detection_timestamp", "class", "count", "avg_confidence"])
+                        if not file_ex:
+                            writer.writeheader()
+                        for k, v in veh_counts.items():
+                            disp = "Mini Bus" if k == "mini_bus" else k.capitalize()
+                            writer.writerow({
+                                "run_folder_name": row_run_name,
+                                "detection_timestamp": ts_str,
+                                "class": disp,
+                                "count": v,
+                                "avg_confidence": 0.0,
+                            })
+                        if choice == '4' and ped_count is not None:
+                            writer.writerow({
+                                "run_folder_name": row_run_name,
+                                "detection_timestamp": ts_str,
+                                "class": "Pedestrian",
+                                "count": ped_count,
+                                "avg_confidence": 0.0,
+                            })
+                except Exception:
+                    pass
+
         safe_write_row(row_dict)
         
     UI.success(f"Batch complete. File safely appended line-by-line to: {out_name}")

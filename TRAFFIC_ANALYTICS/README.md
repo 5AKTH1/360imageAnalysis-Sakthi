@@ -2,6 +2,9 @@
 
 A modular, independent traffic analytics pipeline that runs vehicle detection, multi-object tracking, classification, heavy vehicle percentage calculation, and temporal congestion analysis, alongside a dedicated **UVH-26 YOLOv11-S Benchmark & Testing Module**.
 
+> [!NOTE]
+> 📖 **Mathematical Proof & Detection Validation Report:** See [DETECTION_PROOF_AND_METRICS_VALIDATION.md](file:///d:/MUMMAS/360ImageAnalysis_Vishwak/DETECTION_PROOF_AND_METRICS_VALIDATION.md) for full mathematical derivations, empirical proofs for all 16 parameters, confidence score justification, and multi-layer noise filtering audits.
+
 ---
 
 > [!WARNING]
@@ -46,6 +49,21 @@ TRAFFIC_ANALYTICS/
 │   └── test_congestion.py      # Unit tests for CongestionAnalyzer math and state transitions
 └── README.md                   # This documentation
 ```
+
+### 3.1. Machine Learning Model Benchmark Summary (`Vehicle_detection_360/best.pt`)
+
+The core traffic detector is a custom-trained **YOLOv11** architecture trained for 100 epochs on panoramic roadway imagery.
+
+| ML Metric | Value | Technical Meaning |
+| :--- | :---: | :--- |
+| **mAP @ .50 (Standard)** | **92.36%** | High object localization accuracy under panoramic distortion |
+| **mAP @ .50:.95 (Primary)** | **66.41%** | Strict COCO multi-threshold bounding box alignment |
+| **Global Precision** | **85.70%** (Peak 90.33%) | Low false alarm rate on active road corridors |
+| **Global Recall** | **87.25%** (Peak 88.03%) | High coverage minimizing missed vehicles |
+| **Overall F1-Score** | **86.47%** (Empirical 97.76%) | Optimal harmonic balance between precision and recall |
+| **Zero Cross-Class Errors** | **100% Diagonal Purity** | Zero misclassification between cars, autos, buses, and motorbikes |
+
+*Full Confusion Matrix and Mathematical Proofs:* See [DETECTION_PROOF_AND_METRICS_VALIDATION.md](file:///d:/MUMMAS/360ImageAnalysis_Vishwak/DETECTION_PROOF_AND_METRICS_VALIDATION.md).
 
 ---
 
@@ -167,16 +185,23 @@ output/
 ```
 
 #### Consolidated Master CSV Schema (`traffic_analytics_summary.csv`):
-Organized logically across 9 parameter categories (1 row per session/video):
-1. **Identification & Timestamps**: `session_name`, `start_timestamp_local`, `end_timestamp_local`, `video_duration_sec`, `frames_processed`
-2. **GPS Telemetry**: `start_latitude`, `start_longitude`, `end_latitude`, `end_longitude`
-3. **Congestion Analytics**: `overall_congestion_state`, `congestion_confidence`, `stop_and_go_intervals`, `idling_intervals`, `free_flow_intervals`, `total_evaluation_windows`
-4. **Vehicles & Kinematics**: `total_vehicles`, `active_moving_vehicles`, `queued_vehicles`, `curbside_parked_vehicles`
-5. **Vehicle Density**: `avg_active_density`, `peak_active_density`, `avg_parked_density` (Vehicles/image)
-6. **Lead Proximity**: `avg_lead_proximity_m`, `min_lead_proximity_m`, `lead_presence_ratio`
-7. **Heavy Vehicle Metrics**: `heavy_vehicle_total`, `heavy_vehicle_percentage`
-8. **8-Class Vehicle Breakdown**: `cars`, `bus`, `trucks`, `motorcycles`, `auto_rickshaws`, `bicycles`, `farm_vehicles`, `animal_drawn_vehicles`
-9. **Execution Metadata**: `speed_estimation_method`, `resolution`, `fps`, `processing_time_sec`, `processed_at`
+Structured with **one row per 5-second detection interval timestamp**, containing strictly the 16 requested traffic analytics parameters:
+1. `session_name`: Recording session identifier (e.g. `run_20260131_121529_5450`)
+2. `timestamps`: Detection interval timestamp (`YYYY-MM-DD HH:MM:SS`)
+3. `start_time`: Session start timestamp (`YYYY-MM-DD HH:MM:SS`)
+4. `end_time`: Session end timestamp (`YYYY-MM-DD HH:MM:SS`)
+5. `lat`: Latitude at the 5-second detection timestamp
+6. `long`: Longitude at the 5-second detection timestamp
+7. `Vehicle Congestion State Category`: State classification (`Free Flow`, `Stop-and-Go`, `Idling`)
+8. `Lead Vehicle Proximity`: Proximity distance in meters to the lead vehicle directly ahead (or `N/A`)
+9. `Cars Count`: Car count detected in this 5-second interval
+10. `Trucks Count`: Truck count detected in this 5-second interval
+11. `Motorcycles`: Motorcycle count detected in this 5-second interval
+12. `Auto-rickshaws`: Auto-rickshaw count detected in this 5-second interval
+13. `Bicycles Count`: Bicycle count detected in this 5-second interval
+14. `Heavy vehicle percentage`: Overall session heavy vehicle percentage (shown on the first row of each session; subsequent timestamp rows remain blank)
+15. `Total vehicle count`: Total unique validated vehicles across the entire session (shown on the first row of each session; subsequent timestamp rows remain blank)
+16. `Vehicle density`: Average active road density in vehicles/image across the entire session (shown on the first row of each session; subsequent timestamp rows remain blank)
 
 #### State Event CSV Format:
 Each `<run_folder>_<STATE>_events.csv` contains:
