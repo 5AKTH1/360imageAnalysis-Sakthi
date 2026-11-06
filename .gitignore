@@ -33,6 +33,7 @@ TEST_OUTPUT/
 Results/
 runs/
 pipeline_stitch_cache/
+.geometry_cache/
 
 # =========================
 # Logs

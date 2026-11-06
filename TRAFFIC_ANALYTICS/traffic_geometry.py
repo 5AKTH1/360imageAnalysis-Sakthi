@@ -421,6 +421,11 @@ def is_inside_ego_polygon(box: List[float], ego_polygon: np.ndarray) -> bool:
     x1, y1, x2, y2 = box[:4]
     h = max(1.0, y2 - y1)
 
+    # Test centroid
+    centroid = (int((x1 + x2) / 2.0), int((y1 + y2) / 2.0))
+    if cv2.pointPolygonTest(ego_polygon, centroid, False) >= 0:
+        return True
+
     # Test bottom center point
     bottom_center = (int((x1 + x2) / 2.0), int(y2 - 0.10 * h))
     if cv2.pointPolygonTest(ego_polygon, bottom_center, False) >= 0:

@@ -67,8 +67,9 @@ class PipelinePanoStitcher:
 
     @staticmethod
     def parse_session_date(session_path: str) -> Optional[datetime]:
-        """Extract datetime from session folder name (e.g., run_20260131_121529_5450)."""
-        base = os.path.basename(os.path.normpath(session_path))
+        """Extract datetime from session folder name (e.g., run_20260131_121529_5450) or parent date folders."""
+        norm = os.path.normpath(session_path)
+        base = os.path.basename(norm)
         m = re.search(r"run_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})", base)
         if m:
             try:
@@ -76,6 +77,26 @@ class PipelinePanoStitcher:
                 return datetime(y, mo, d, h, mi, s)
             except Exception:
                 pass
+
+        # Check parents for 8-digit date folders (e.g. 20052026 or 20260520)
+        curr = norm
+        for _ in range(3):
+            folder_name = os.path.basename(curr)
+            if re.fullmatch(r"\d{8}", folder_name):
+                # DDMMYYYY format
+                try:
+                    return datetime.strptime(folder_name, "%d%m%Y")
+                except Exception:
+                    pass
+                # YYYYMMDD format
+                try:
+                    return datetime.strptime(folder_name, "%Y%m%d")
+                except Exception:
+                    pass
+            parent = os.path.dirname(curr)
+            if parent == curr:
+                break
+            curr = parent
         return None
 
     @staticmethod
@@ -87,11 +108,11 @@ class PipelinePanoStitcher:
         omni_json_path: Optional[str] = None,
         force_restitch: bool = False,
         target_fps: Optional[float] = None,
-        run_sift: bool = True,
+        run_sift: bool = False,
         keep_cache: bool = False,
     ) -> str:
         """
-        Run the PIPELINE's native undistortion and SIFT stitching pipeline to create Final_Stitch.mp4.
+        Run the PIPELINE's native undistortion and calibrated stitching pipeline to create Final_Stitch.mp4.
 
         Args:
             session_dir: Path to directory containing LENS1 to LENS6.
@@ -101,7 +122,7 @@ class PipelinePanoStitcher:
             omni_json_path: Path to calibration_omni.json.
             force_restitch: If True, overwrite any existing stitched video.
             target_fps: Optional target FPS (e.g., 10.0) for high-efficiency analytics.
-            run_sift: Whether to run SIFT angle calibration from PIPELINE.
+            run_sift: Whether to run SIFT angle calibration from PIPELINE (bypassed for post-March).
             keep_cache: If False, automatically purges intermediate lens clips to save disk space.
 
         Returns:
@@ -114,7 +135,8 @@ class PipelinePanoStitcher:
         if not os.path.exists(omni_json):
             raise FileNotFoundError(f"Omnidirectional calibration JSON not found at: {omni_json}")
 
-        work_dir = os.path.join(output_dir, f"_stitch_cache_{session_name}")
+        start_tag = f"_T{int(start_sec)}s" if (start_sec and start_sec > 0) else ""
+        work_dir = os.path.join(output_dir, f"_stitch_cache_{session_name}{start_tag}")
         raw_dir = os.path.join(work_dir, "RAW_TRIMMED")
         undist_dir = os.path.join(work_dir, "UNDISTORTED")
         intr_dir = os.path.join(work_dir, "INTRINSICS")
@@ -125,7 +147,7 @@ class PipelinePanoStitcher:
 
         fps_tag = f"_{int(target_fps)}fps" if (target_fps and target_fps > 0) else ""
         dur_label = f"D{int(duration_sec)}s{fps_tag}" if (duration_sec and duration_sec > 0) else f"FULL{fps_tag}"
-        stitched_mp4 = os.path.join(output_dir, f"Final_Stitch_{session_name}_{dur_label}.mp4")
+        stitched_mp4 = os.path.join(output_dir, f"Final_Stitch_{session_name}{start_tag}_{dur_label}.mp4")
 
         # Reuse if already stitched
         if not force_restitch and os.path.exists(stitched_mp4) and os.path.getsize(stitched_mp4) > 100000:
@@ -156,10 +178,10 @@ class PipelinePanoStitcher:
         eff_fps = float(target_fps) if (target_fps and target_fps > 0) else native_fps
         eff_dur = min(duration_sec, max_duration_sec) if (duration_sec and duration_sec > 0) else max_duration_sec
 
-        # Date-routing logic: >= March 1, 2026 is optimized, older is legacy
+        # Date-routing logic: >= March 1, 2026 uses calibrated per-lens geometry, older is legacy
         session_dt = PipelinePanoStitcher.parse_session_date(norm_session)
-        is_optimized = (session_dt >= datetime(2026, 3, 1)) if session_dt else False
-        route_name = "OPTIMIZED" if is_optimized else "LEGACY"
+        is_optimized = (session_dt >= datetime(2026, 3, 1)) if session_dt else True
+        route_name = "OPTIMIZED (Calibrated Post-March 2D Geometry)" if is_optimized else "LEGACY (January 60-deg Geometry)"
         print(f"\n[PIPELINE STITCHER] Session: {session_name} | Date: {session_dt} | Mode: {route_name}")
         print(f"                   Duration: {eff_dur:.1f}s (Start: {start_sec:.1f}s) | Target FPS: {eff_fps:.2f} (Native: {native_fps:.2f})")
 
@@ -217,14 +239,15 @@ class PipelinePanoStitcher:
         print(f"[PIPELINE STITCHER] Undistortion for 6 lenses completed in {undist_elapsed}s.")
 
         # Step 2: Stitch video into 360 panorama using PIPELINE's native stitcher (Legacy / Optimized)
-        sift_label = "with SIFT" if run_sift else "without SIFT"
-        print(f"[PIPELINE STITCHER] Step 2/2: Blending into 360° panorama using PIPELINE stitcher ({sift_label})...")
-        t1 = time.perf_counter()
-
         if is_optimized:
+            run_sift = False  # Calibrated 2D post-March geometry is subpixel accurate; bypass SIFT to prevent drift
             stitcher = OptimizedClipVideoStitcher(intrinsics_dir=intr_dir)
         else:
             stitcher = LegacyClipVideoStitcher(intrinsics_dir=intr_dir)
+
+        sift_label = "with SIFT" if run_sift else "without SIFT"
+        print(f"[PIPELINE STITCHER] Step 2/2: Blending into 360° panorama using PIPELINE stitcher ({sift_label})...")
+        t1 = time.perf_counter()
 
         # Use PIPELINE's native stitch_video method
         success = stitcher.stitch_video(

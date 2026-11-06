@@ -90,6 +90,16 @@ class TestTrafficGeometry(unittest.TestCase):
         box_road = [500, 400, 600, 500]
         self.assertFalse(is_inside_ego_polygon(box_road, polygon))
 
+        # Test against DEFAULT_EGO_POLYGON for vehicle roof rig artifacts
+        from TRAFFIC_ANALYTICS.traffic_config import DEFAULT_EGO_POLYGON
+        poly_rig = np.array(DEFAULT_EGO_POLYGON, dtype=np.int32)
+        # Left sensor mount (#95)
+        self.assertTrue(is_inside_ego_polygon([362, 770, 467, 838], poly_rig))
+        # Right lidar puck (#92)
+        self.assertTrue(is_inside_ego_polygon([1303, 780, 1400, 960], poly_rig))
+        # Center car on road (#99)
+        self.assertFalse(is_inside_ego_polygon([935, 514, 1044, 739], poly_rig))
+
     def test_calculate_physical_speed_kmh(self):
         # Target car moving forward at 5 m/s while ego car is moving at 10 m/s
         # Total forward speed = 15 m/s = 54 km/h

@@ -28,6 +28,7 @@ class PanoramicImageDetector:
             [3328, 1664], # Locked to bottom-right corner
             [0, 1664]     # Locked to bottom-left corner
         ], np.int32)        
+        self.ENABLE_EGO_POLYGON = False        
         
         self.CONF_FAR = 0.10        
         self.CONF_CLOSE = 0.30    
@@ -100,7 +101,7 @@ class PanoramicImageDetector:
                     
                     # 2. Ego-Vehicle Polygon Mask
                     bottom_center = (int((box[0] + box[2]) / 2), int(box[3]))
-                    if cv2.pointPolygonTest(self.EGO_POLYGON, bottom_center, False) >= 0:
+                    if self.ENABLE_EGO_POLYGON and cv2.pointPolygonTest(self.EGO_POLYGON, bottom_center, False) >= 0:
                         continue
                     
                     raw_label = self.model.names[cls_idx]
@@ -183,8 +184,9 @@ class PanoramicImageDetector:
                 cv2.putText(frame, label_text, (box[0], box[1] - 10), 
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
                 
-        # Draw the custom Ego-Vehicle exclusion zone
-        cv2.polylines(frame, [self.EGO_POLYGON], isClosed=True, color=(0, 0, 255), thickness=2)
+        # Draw the custom Ego-Vehicle exclusion zone (if enabled)
+        if self.ENABLE_EGO_POLYGON:
+            cv2.polylines(frame, [self.EGO_POLYGON], isClosed=True, color=(0, 0, 255), thickness=2)
 
         # --- DRAW COUNTER OVERLAY ---
         cv2.rectangle(frame, (10, 10), (250, 230), (0,0,0), -1) 

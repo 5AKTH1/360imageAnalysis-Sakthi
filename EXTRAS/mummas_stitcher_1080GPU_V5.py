@@ -228,13 +228,6 @@ def get_intrinsics_for_lens(lens_num, omni_json_path, is_optimized):
     
     if is_optimized:
         json_num = lens_num
-        if lens_num == 2:
-            json_num = 1
-            print(f"   [Warning] Missing calibration for Lens 2. Falling back to Lens 1.")
-        elif lens_num == 5:
-            json_num = 6
-            print(f"   [Warning] Missing calibration for Lens 5. Falling back to Lens 6.")
-            
         opt_filename = f"lens{json_num}_calibration_omni.json"
         opt_path = os.path.join(base_dir, opt_filename)
         
@@ -247,7 +240,52 @@ def get_intrinsics_for_lens(lens_num, omni_json_path, is_optimized):
     K, D, xi, orig_size = load_omni_intrinsics(omni_json_path)
     return K, D, xi, orig_size, json_filename
 
-def process_and_undistort(frame, K_orig, D, xi, orig_size, fov_scale=0.4, downscale=0.5):
+def scale_intrinsics_resolution_aware(K_orig, orig_size, w, h):
+    """
+    Scale camera intrinsic matrix K from calibration resolution to target stream resolution (w, h).
+    Handles center-crop aspect ratio changes (e.g. 4:3 [2880, 3840] -> 16:9 [1080, 1920]).
+    """
+    if not orig_size:
+        return K_orig.copy()
+
+    orig_w, orig_h = float(orig_size[0]), float(orig_size[1])
+    target_aspect = float(w) / float(h)
+    orig_aspect = orig_w / orig_h
+    K_scaled = K_orig.copy().astype(np.float64)
+
+    if abs(orig_aspect - target_aspect) > 0.02:
+        if orig_aspect > target_aspect:
+            effective_orig_w = orig_h * target_aspect
+            crop_x = (orig_w - effective_orig_w) / 2.0
+            scale_x = w / effective_orig_w
+            scale_y = h / orig_h
+
+            K_scaled[0, 0] = K_orig[0, 0] * scale_x
+            K_scaled[1, 1] = K_orig[1, 1] * scale_y
+            K_scaled[0, 2] = (K_orig[0, 2] - crop_x) * scale_x
+            K_scaled[1, 2] = K_orig[1, 2] * scale_y
+        else:
+            effective_orig_h = orig_w / target_aspect
+            crop_y = (orig_h - effective_orig_h) / 2.0
+            scale_x = w / orig_w
+            scale_y = h / effective_orig_h
+
+            K_scaled[0, 0] = K_orig[0, 0] * scale_x
+            K_scaled[1, 1] = K_orig[1, 1] * scale_y
+            K_scaled[0, 2] = K_orig[0, 2] * scale_x
+            K_scaled[1, 2] = (K_orig[1, 2] - crop_y) * scale_y
+    else:
+        scale_x = w / orig_w
+        scale_y = h / orig_h
+        K_scaled[0, 0] = K_orig[0, 0] * scale_x
+        K_scaled[1, 1] = K_orig[1, 1] * scale_y
+        K_scaled[0, 2] = K_orig[0, 2] * scale_x
+        K_scaled[1, 2] = K_orig[1, 2] * scale_y
+
+    K_scaled[2, 2] = 1.0
+    return K_scaled
+
+def process_and_undistort(frame, K_orig, D, xi, orig_size, fov_scale=0.45, downscale=0.5):
     try:
         if downscale != 1.0:
             new_w = int(frame.shape[1] * downscale)
@@ -258,11 +296,7 @@ def process_and_undistort(frame, K_orig, D, xi, orig_size, fov_scale=0.4, downsc
         w, h = img_h, img_w  
         xi_vec = np.array([xi], dtype=np.float64)
 
-        K_scaled = K_orig.copy()
-        if orig_size:
-            scale_factor = w / orig_size[0] 
-            K_scaled = K_orig * scale_factor
-            K_scaled[2, 2] = 1.0 
+        K_scaled = scale_intrinsics_resolution_aware(K_orig, orig_size, w, h)
         
         K_new = np.eye(3)
         K_new[0, 0] = w * fov_scale 
@@ -956,14 +990,14 @@ class OptimizedImageStitcher:
         self.CROP_TOP = 191      
         self.CROP_BOTTOM = 193   
         
-        self.LENS_ZOOMS = [1.2500, 1.2200, 1.0800, 1.2500, 1.2500, 1.2500]
+        self.LENS_ZOOMS = [1.0000, 1.0000, 1.0000, 1.0000, 1.0000, 1.0000]
         self.LENS_ORIENTATIONS = [
-            (-73.1664, 0.0000),  # Lens 1
+            (-66.9137, -4.1633), # Lens 1
             (-135.8652, 0.0000), # Lens 2
             (165.3833, 0.0000),  # Lens 3
-            (117.0267, 0.0000),  # Lens 4
-            (47.8264, 0.0000),   # Lens 5
-            (-15.5961, 0.0000),  # Lens 6
+            (111.0267, 4.0000),  # Lens 4
+            (43.1481, -3.3981),  # Lens 5
+            (-17.6412, 1.7152),  # Lens 6
         ]
         
         self.maps_x = []
@@ -1506,14 +1540,14 @@ class OptimizedClipVideoStitcher:
         self.CROP_TOP = 191      
         self.CROP_BOTTOM = 193   
         
-        self.LENS_ZOOMS = [1.2500, 1.2200, 1.0800, 1.2500, 1.2500, 1.2500]
+        self.LENS_ZOOMS = [1.0000, 1.0000, 1.0000, 1.0000, 1.0000, 1.0000]
         self.LENS_ORIENTATIONS = [
-            (-73.1664, 0.0000), # Lens 1
+            (-66.9137, -4.1633), # Lens 1
             (-135.8652, 0.0000), # Lens 2
-            (165.3833, 0.0000), # Lens 3
-            (117.0267, 0.0000), # Lens 4
-            (47.8264, 0.0000), # Lens 5
-            (-15.5961, 0.0000), # Lens 6
+            (165.3833, 0.0000),  # Lens 3
+            (111.0267, 4.0000),  # Lens 4
+            (43.1481, -3.3981),  # Lens 5
+            (-17.6412, 1.7152),  # Lens 6
         ]
         
         self.maps_x = []
@@ -2371,11 +2405,7 @@ class ClipVideoUndistorter:
         w = vid_h
         h = vid_w
 
-        K_scaled = K_orig.copy()
-        if orig_size:
-            scale_factor = w / orig_size[0]
-            K_scaled = K_orig * scale_factor
-            K_scaled[2, 2] = 1.0
+        K_scaled = scale_intrinsics_resolution_aware(K_orig, orig_size, w, h)
 
         K_new = np.eye(3)
         K_new[0, 0] = w * fov_scale
@@ -2494,6 +2524,7 @@ class ClipVehicleDetector:
             [3287, 1013], [3328, 1664], [0, 1664]
         ]
         self.EGO_POLYGON = np.array([[int(x * scale_x), int(y * scale_y)] for x, y in poly], np.int32)
+        self.ENABLE_EGO_POLYGON = False
 
     def get_dynamic_threshold(self, bbox_bottom_y, label):
         if label in ['bus', 'truck']: 
@@ -2560,7 +2591,7 @@ class ClipVehicleDetector:
                     
                     check_y = int(box[3] - ((box[3] - box[1]) * 0.1))
                     bottom_center = (int((box[0] + box[2]) / 2), check_y)
-                    if cv2.pointPolygonTest(self.EGO_POLYGON, bottom_center, False) >= 0: 
+                    if self.ENABLE_EGO_POLYGON and cv2.pointPolygonTest(self.EGO_POLYGON, bottom_center, False) >= 0: 
                         continue
                         
                     raw_label = self.model.names[cls_idx]
@@ -2681,7 +2712,8 @@ class ClipVehicleDetector:
                         cv2.rectangle(frame, (box[0], box[1]), (box[2], box[3]), color, 3) 
             
             if save_media:
-                cv2.polylines(frame, [self.EGO_POLYGON], isClosed=True, color=(0, 0, 255), thickness=2)
+                if self.ENABLE_EGO_POLYGON:
+                    cv2.polylines(frame, [self.EGO_POLYGON], isClosed=True, color=(0, 0, 255), thickness=2)
                 cv2.rectangle(frame, (10, 10), (250, 230), (0,0,0), -1) 
                 
                 for i, (v_type, count) in enumerate(live_counts.items()): 
@@ -2738,6 +2770,7 @@ class ClipPedestrianDetector:
             [3328, 1664], 
             [0, 1664]     
         ], np.int32)
+        self.ENABLE_EGO_POLYGON = False
 
     def process_video(self, video_path, vehicle_json_path, output_path, json_path, meta, save_media=True):
         start_time = time.perf_counter() 
@@ -2822,7 +2855,8 @@ class ClipPedestrianDetector:
 
             # --- SAHI INFERENCE ---
             sahi_frame = frame.copy()
-            cv2.fillPoly(sahi_frame, [scaled_ego_polygon], (0, 0, 0))
+            if self.ENABLE_EGO_POLYGON:
+                cv2.fillPoly(sahi_frame, [scaled_ego_polygon], (0, 0, 0))
             
             result = get_sliced_prediction(
                 sahi_frame,
@@ -3068,6 +3102,7 @@ class PanoramicImageDetector:
             [3328, 1664], 
             [0, 1664]     
         ], np.int32)        
+        self.ENABLE_EGO_POLYGON = False        
         
         self.CONF_FAR = 0.10        
         self.CONF_CLOSE = 0.18    
@@ -3141,7 +3176,7 @@ class PanoramicImageDetector:
                     if box[3] < self.SKY_Y_LIMIT: continue 
                     
                     bottom_center = (int((box[0] + box[2]) / 2), int(box[3]))
-                    if cv2.pointPolygonTest(self.EGO_POLYGON, bottom_center, False) >= 0:
+                    if self.ENABLE_EGO_POLYGON and cv2.pointPolygonTest(self.EGO_POLYGON, bottom_center, False) >= 0:
                         continue
                     
                     raw_label = self.model.names[cls_idx]
@@ -3236,7 +3271,8 @@ class PanoramicImageDetector:
                 
         # Draw the custom Ego-Vehicle exclusion zone
         if save_media:
-            cv2.polylines(frame, [self.EGO_POLYGON], isClosed=True, color=(0, 0, 255), thickness=2)
+            if self.ENABLE_EGO_POLYGON:
+                cv2.polylines(frame, [self.EGO_POLYGON], isClosed=True, color=(0, 0, 255), thickness=2)
 
             # --- DRAW COUNTER OVERLAY ---
             cv2.rectangle(frame, (10, 10), (250, 230), (0,0,0), -1) 
@@ -3295,6 +3331,7 @@ class PanoramicPedestrianDetector:
             [3328, 1664], 
             [0, 1664]     
         ], np.int32)
+        self.ENABLE_EGO_POLYGON = False
 
     def process_single_image(self, pano_path, veh_json_path, out_img_path, meta, frame_arr=None, save_media=True):
         start_time = time.perf_counter() 
@@ -3320,7 +3357,8 @@ class PanoramicPedestrianDetector:
         # --- OPTIMIZED SAHI INFERENCE ---
         # =========================================================
         sahi_frame = img.copy()
-        cv2.fillPoly(sahi_frame, [scaled_ego_polygon], (0, 0, 0))
+        if self.ENABLE_EGO_POLYGON:
+            cv2.fillPoly(sahi_frame, [scaled_ego_polygon], (0, 0, 0))
         
         result = get_sliced_prediction(
             sahi_frame,

@@ -131,15 +131,23 @@ def calculate_heavy_vehicle_percentage(counts: Dict[str, int]) -> float:
 DEFAULT_VEHICLE_MODEL_PATH: str = r"D:\MUMMAS\360ImageAnalysis_Vishwak\Vehicle_detection_360\best.pt"
 DEFAULT_UVH_MODEL_PATH: str = r"D:\MUMMAS\360ImageAnalysis_Vishwak\models\UVH-26\weights\YOLOv11-S\UVH-26-MV-YOLOv11-S.pt"
 
+# Toggle switch for ego-vehicle exclusion polygon
+# Set to True to enable polygon exclusion of vehicle roof hardware/sensor artifacts (default: True)
+ENABLE_EGO_POLYGON: bool = True
+
 # Base Ego-Vehicle exclusion polygon for 1920x960 resolution
-# Masks car roof hardware (left sensors and right lidar cylinder rack) while preserving visible road
+# Masks car roof hardware (left sensor mount #95 and right lidar puck #92) while preserving 100% visible road ahead
 DEFAULT_EGO_POLYGON = [
-    [0, 870],
-    [380, 870],
-    [420, 955],
-    [1200, 955],
-    [1220, 840],
-    [1920, 840],
+    [0, 810],
+    [260, 810],
+    [270, 750],   # Climbs over left sensor mount (#95)
+    [520, 750],
+    [540, 910],   # Drops down to preserve full forward roadway
+    [1200, 910],  # Forward roadway horizon
+    [1220, 750],  # Climbs over right lidar puck (#92)
+    [1580, 750],  # Right equipment & rail
+    [1600, 810],
+    [1920, 810],
     [1920, 960],
     [0, 960]
 ]
@@ -221,6 +229,8 @@ CONSOLIDATED_SUMMARY_CSV_NAME: str = "traffic_analytics_summary.csv"
 CONSOLIDATED_SUMMARY_COLUMNS: List[str] = [
     "session_name",
     "timestamps",
+    "start_time",
+    "end_time",
     "lat",
     "long",
     "Vehicle Congestion State Category",
@@ -233,6 +243,15 @@ CONSOLIDATED_SUMMARY_COLUMNS: List[str] = [
     "Heavy vehicle percentage",
     "Total vehicle count",
     "Vehicle density",
+]
+
+# Extended columns for Batch Processed CSVs & Per-Timestamp Tracking Breakdown
+# Differentiates Instantaneous Visible Density vs. Deduplicated Cumulative Unique Vehicle Counts
+BATCH_PROCESSED_CSV_COLUMNS: List[str] = CONSOLIDATED_SUMMARY_COLUMNS + [
+    "Visible Vehicles (Instantaneous)",
+    "New Unique Vehicles",
+    "Cumulative Unique Vehicles",
+    "Active Track IDs",
 ]
 
 # Required columns for Generic Detection/Count Records (Requirement 12)
@@ -314,6 +333,12 @@ class TrafficConfig:
     track_heal_max_gap_frames: int = 45
     track_heal_max_dist_pixels: float = 150.0
 
+    # --- Cross-Timestamp Session Tracking (5-Second Batch Sampling) ---
+    cross_timestamp_max_coast_sec: float = 16.0
+    cross_timestamp_match_threshold: float = 0.36
+    cross_timestamp_stage2_threshold: float = 0.30
+    cross_timestamp_appearance_veto: float = 0.28
+
     # --- Vehicle-Level Kinematic & Motion Thresholds ---
     # Apparent image-space velocity threshold (px/sec) for image-space fallback
     stationary_speed_threshold_px_per_sec: float = 12.0
@@ -345,6 +370,7 @@ class TrafficConfig:
     uvh_target_classes: List[str] = field(default_factory=lambda: ["bicycle"])
 
     # --- Filtering and Default Settings ---
+    enable_ego_polygon: bool = ENABLE_EGO_POLYGON
     target_classes: Optional[Set[str]] = field(
         default_factory=lambda: {
             "car", "truck", "bus", "motorcycle", "motorbike", "van", "auto", "vehicle", "auto-rickshaw",
