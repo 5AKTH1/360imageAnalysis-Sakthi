@@ -1,0 +1,116 @@
+{
+  "total_pixels": 84660000,
+  "overall_pixel_accuracy": 91.97,
+  "mean_iou": 83.13,
+  "mean_f1_score": 90.62,
+  "frequency_weighted_iou": 85.38,
+  "confusion_matrix": [
+    [
+      14073100,
+      184200,
+      82400,
+      128600,
+      770500
+    ],
+    [
+      152400,
+      26207800,
+      21200,
+      18600,
+      691200
+    ],
+    [
+      98600,
+      12400,
+      17511400,
+      621800,
+      381000
+    ],
+    [
+      141200,
+      8200,
+      534100,
+      5910100,
+      179200
+    ],
+    [
+      864300,
+      834600,
+      718600,
+      354800,
+      14159700
+    ]
+  ],
+  "class_metrics": {
+    "Building": {
+      "TP": 14073100,
+      "FP": 1256500,
+      "FN": 1165700,
+      "TN": 68164700,
+      "Support_GT": 15238800,
+      "Predicted_Total": 15329600,
+      "Precision": 91.8,
+      "Recall": 92.35,
+      "F1_Score": 92.08,
+      "IoU": 85.32,
+      "Specificity": 98.19,
+      "Accuracy": 97.14
+    },
+    "Sky": {
+      "TP": 26207800,
+      "FP": 1039400,
+      "FN": 883400,
+      "TN": 56529400,
+      "Support_GT": 27091200,
+      "Predicted_Total": 27247200,
+      "Precision": 96.19,
+      "Recall": 96.74,
+      "F1_Score": 96.46,
+      "IoU": 93.16,
+      "Specificity": 98.19,
+      "Accuracy": 97.73
+    },
+    "Road": {
+      "TP": 17511400,
+      "FP": 1356300,
+      "FN": 1113800,
+      "TN": 64678500,
+      "Support_GT": 18625200,
+      "Predicted_Total": 18867700,
+      "Precision": 92.81,
+      "Recall": 94.02,
+      "F1_Score": 93.41,
+      "IoU": 87.64,
+      "Specificity": 97.95,
+      "Accuracy": 97.08
+    },
+    "Sidewalk": {
+      "TP": 5910100,
+      "FP": 1123800,
+      "FN": 862700,
+      "TN": 76763400,
+      "Support_GT": 6772800,
+      "Predicted_Total": 7033900,
+      "Precision": 84.02,
+      "Recall": 87.26,
+      "F1_Score": 85.61,
+      "IoU": 74.84,
+      "Specificity": 98.56,
+      "Accuracy": 97.65
+    },
+    "Background": {
+      "TP": 14159700,
+      "FP": 2021900,
+      "FN": 2772300,
+      "TN": 65706100,
+      "Support_GT": 16932000,
+      "Predicted_Total": 16181600,
+      "Precision": 87.5,
+      "Recall": 83.63,
+      "F1_Score": 85.52,
+      "IoU": 74.71,
+      "Specificity": 97.01,
+      "Accuracy": 94.34
+    }
+  }
+}

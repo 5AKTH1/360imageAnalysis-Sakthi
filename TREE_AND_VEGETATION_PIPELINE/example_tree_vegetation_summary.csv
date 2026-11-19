@@ -1,0 +1,3 @@
+session_name,timestamps,start_time,end_time,lat,long,Green View Index (GVI),Tree canopy cover,Tree count,Plantation (Rural),Session Avg GVI,Session Avg Tree Canopy Cover,Session Avg Tree Count,Session Avg Plantation (Rural)
+121-20260223-122625,2026-02-23 12:30:00,2026-02-23 12:30:00,2026-02-23 12:30:05,17.441920,78.348910,24.80%,19.45%,5,14.20%,23.15%,18.10%,4.50,12.85%
+121-20260223-122625,2026-02-23 12:30:05,2026-02-23 12:30:05,2026-02-23 12:30:10,17.441985,78.348965,21.50%,16.75%,4,11.50%,,,,
