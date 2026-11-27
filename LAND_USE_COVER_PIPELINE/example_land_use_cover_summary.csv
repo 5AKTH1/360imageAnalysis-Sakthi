@@ -1,0 +1,3 @@
+session_name,timestamps,start_time,end_time,lat,long,Impervious surface fraction,Dominant land use,Bare soil fraction,Agricultural land cover (Rural),Open space,Waterbody,Session Dominant Land Use,Session Avg Impervious (%),Session Avg Bare Soil (%),Session Avg Agricultural (%),Session Avg Open Space (%),Session Waterbody Presence
+121-20260223-122625,2026-02-23 12:30:00,2026-02-23 12:30:00,2026-02-23 12:30:05,17.441920,78.348910,48.65%,Commercial,2.10%,0.00%,1.85%,No,Commercial,47.20%,2.35%,0.00%,2.05%,No
+121-20260223-122625,2026-02-23 12:30:05,2026-02-23 12:30:05,2026-02-23 12:30:10,17.441985,78.348965,45.75%,Commercial,2.60%,0.00%,2.25%,No,,,,,,
